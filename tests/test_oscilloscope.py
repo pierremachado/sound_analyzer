@@ -86,6 +86,7 @@ def test_spectrum_scaling_and_parabolic_peak() -> None:
     assert abs(spec_bin.peak_frequency - 128.0) < 0.05
 
     # Senoide fora de bin (entre bins) deve ser refinada pela interpolação parabólica
+    # e não deve gerar pico artificial em 0 Hz (remoção de DC ponderada pela janela)
     fs_audio = 44100.0
     t = np.arange(4096, dtype=np.float64) / fs_audio
     f_offbin = 440.0  # bin = 40.868 (não inteiro!)
@@ -93,6 +94,7 @@ def test_spectrum_scaling_and_parabolic_peak() -> None:
     assert abs(spec_off.peak_frequency - f_offbin) < 0.35, (
         f"Interpolação parabólica imprecisa: {spec_off.peak_frequency}"
     )
+    assert spec_off.mag_dbfs[0] <= -115.0, f"Vazamento artificial em 0 Hz: {spec_off.mag_dbfs[0]} dBFS"
 
     # Comprimento ímpar: último bin ainda possui par negativo
     n_odd = 4095

@@ -74,10 +74,6 @@ def estimate_harmonic_pitch(
     if f_hi <= f_lo:
         return _empty_pitch_result("silence")
 
-    s_ac = arr - float(np.mean(arr))
-    if float(np.max(np.abs(s_ac))) < 1e-5:
-        return _empty_pitch_result("silence")
-
     # Janela de Blackman: lóbulos laterais em -58 dB impedem que vazamento
     # espectral de um pico forte seja confundido com harmônicos reais.
     idx = np.arange(n, dtype=np.float64)
@@ -85,6 +81,10 @@ def estimate_harmonic_pitch(
     win = 0.42 - 0.50 * np.cos(phase) + 0.08 * np.cos(2.0 * phase)
     win_sum = float(np.sum(win))
     if win_sum <= 1e-12:
+        return _empty_pitch_result("silence")
+
+    s_ac = arr - float(np.dot(arr, win) / win_sum)
+    if float(np.max(np.abs(s_ac))) < 1e-5:
         return _empty_pitch_result("silence")
 
     # Zero-padding para interpolação suave do espectro (~1.3 a 2.7 Hz/bin em 44.1 kHz)

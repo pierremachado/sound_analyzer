@@ -49,9 +49,13 @@ def compute_oscilloscope_spectrum(
     else:
         win = np.ones(n, dtype=np.float64)
 
-    s_ac = arr - float(np.mean(arr))
+    win_sum = float(np.sum(win))
+    # Subtrai a média ponderada pela janela para remover DC real sem injetar
+    # componente artificial em 0 Hz causada por ciclos incompletos na borda.
+    dc_weighted = float(np.dot(arr, win) / win_sum) if win_sum > 1e-12 else float(np.mean(arr))
+    s_ac = arr - dc_weighted
     y_fft = np.fft.rfft(s_ac * win)
-    mag = np.abs(y_fft) / float(np.sum(win))
+    mag = np.abs(y_fft) / win_sum
 
     # DC (bin 0) e Nyquist (último bin quando N é par) não possuem par negativo.
     last_paired = mag.size - (1 if (n % 2 == 0) else 0)
