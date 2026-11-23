@@ -211,13 +211,15 @@ class VideoDockWidget(QDockWidget):
     def set_pip_mode(self, floating: bool, default_size: QSize = QSize(384, 240)) -> None:
         """Alterna entre janela flutuante PiP (sempre no topo) e acoplada."""
         if self.isFloating() != floating:
+            # setFloating() dispara topLevelChanged -> _on_top_level_changed,
+            # que atualiza estilo, botão e emite pip_toggled uma única vez.
             self.setFloating(floating)
+            return
         if floating:
             self._apply_floating_window_style(default_size=default_size)
         self.btn_pip.blockSignals(True)
         self.btn_pip.setChecked(self.isFloating())
         self.btn_pip.blockSignals(False)
-        self.pip_toggled.emit(self.isFloating())
 
     def _apply_floating_window_style(self, default_size: Optional[QSize] = None) -> None:
         if self._updating_flags or not self.isFloating():
@@ -239,6 +241,15 @@ class VideoDockWidget(QDockWidget):
             return
         if floating:
             self._apply_floating_window_style(default_size=QSize(384, 240))
+        else:
+            self._updating_flags = True
+            try:
+                was_visible = self.isVisible()
+                self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+                if was_visible:
+                    self.show()
+            finally:
+                self._updating_flags = False
         self.btn_pip.blockSignals(True)
         self.btn_pip.setChecked(floating)
         self.btn_pip.blockSignals(False)

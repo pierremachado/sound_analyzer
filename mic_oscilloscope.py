@@ -62,7 +62,7 @@ from src.audio import (
     list_audio_inputs,
     load_audio_file,
 )
-from src.metrics import compute_audio_metrics, frequency_to_musical_note
+from src.metrics import AudioMetrics, compute_audio_metrics, frequency_to_musical_note
 from src.spectral import (
     HarmonicPitchResult,
     SpectrumResult,
@@ -212,6 +212,7 @@ class MicOscilloscopeWindow(QMainWindow):
         self._per: Optional[PeriodResult] = None
         self._spec: Optional[SpectrumResult] = None
         self._pitch: Optional[HarmonicPitchResult] = None
+        self._metrics: Optional[AudioMetrics] = None
         self._peak_hold_dbfs: Optional[np.ndarray] = None
         self._status_flash_text = ""
 
@@ -482,7 +483,7 @@ class MicOscilloscopeWindow(QMainWindow):
         bottom.addWidget(self.btn_save)
         root.addLayout(bottom)
 
-        self._update_zoom_label()
+        self._apply_sample_rate(self.sample_rate)
 
     def _populate_sources(self) -> None:
         self.cmb_source.blockSignals(True)
@@ -558,11 +559,11 @@ class MicOscilloscopeWindow(QMainWindow):
         if self._loaded_audio is None:
             return
         if self._using_video_clock and self._media_player is not None:
-            if (
-                self._media_player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
-                or self._current_media_sample() >= self._loaded_audio.n_frames
-            ):
+            end_margin = max(1, self._loaded_audio.sample_rate // 10)
+            at_end = self._current_media_sample() >= max(0, self._loaded_audio.n_frames - end_margin)
+            if at_end:
                 self._media_player.setPosition(0)
+                self._qt_last_pos_ms = 0
             self._qt_last_pos_time = time.monotonic()
             self._media_player.play()
         elif self.player is not None:
@@ -805,6 +806,9 @@ class MicOscilloscopeWindow(QMainWindow):
 
         if auto_play:
             self._media_play()
+        elif self._using_video_clock and self._media_player is not None:
+            # Força o backend a decodificar e exibir o 1º frame mesmo abrindo pausado
+            self._media_player.pause()
         self._sync_player_buttons()
 
     def _exit_file_mode(self, restart_mic: bool = True) -> None:
@@ -1073,6 +1077,7 @@ class MicOscilloscopeWindow(QMainWindow):
         self._per = estimate_signal_period(self._samples, self.sample_rate, self._trig)
         self._spec = compute_oscilloscope_spectrum(self._samples, self.sample_rate)
         self._pitch = estimate_harmonic_pitch(self._samples, self.sample_rate)
+        self._metrics = compute_audio_metrics(self._samples, self.sample_rate)
 
         if self.chk_peak_hold.isChecked():
             if self._peak_hold_dbfs is None or self._peak_hold_dbfs.size != self._spec.mag_dbfs.size:
@@ -1100,7 +1105,7 @@ class MicOscilloscopeWindow(QMainWindow):
 
         x_min_ms = (pan_start / self.sample_rate) * 1e3
         x_max_ms = ((pan_start + win_len) / self.sample_rate) * 1e3
-        metrics = compute_audio_metrics(self._samples, self.sample_rate)
+        metrics = self._metrics or compute_audio_metrics(self._samples, self.sample_rate)
 
         self.wave_plot.set_data(
             t_ms=self._per.t_plot_ms,
@@ -1153,7 +1158,7 @@ class MicOscilloscopeWindow(QMainWindow):
         if self._samples is None or self._trig is None or self._per is None or self._spec is None:
             return
 
-        metrics = compute_audio_metrics(self._samples, self.sample_rate)
+        metrics = self._metrics or compute_audio_metrics(self._samples, self.sample_rate)
         df_hz = self.sample_rate / max(1, self._samples.size)
 
         if self._pitch is not None and self._pitch.valid:
@@ -1194,7 +1199,11 @@ class MicOscilloscopeWindow(QMainWindow):
 
         clip_txt = "ALERTA: CLIPPING!" if metrics.is_clipping else "OK (sem clipping)"
         if self._loaded_audio is not None:
-            pos_str = format_timestamp(self._current_media_sec())
+            if self._is_scrubbing and self._last_player_sample >= 0:
+                display_sec = self._last_player_sample / max(1, self._loaded_audio.sample_rate)
+            else:
+                display_sec = self._current_media_sec()
+            pos_str = format_timestamp(display_sec)
             dur_str = format_timestamp(self._loaded_audio.duration_sec)
             src_label = f"{self._loaded_audio.path.name} ({pos_str}/{dur_str})"
             active_prefix = "VÍDEO ATIVO      " if self._loaded_audio.has_video else "ARQUIVO ATIVO    "

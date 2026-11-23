@@ -261,6 +261,38 @@ def test_audio_file_player_wav_mp3_and_gui() -> None:
         frozen = player.position_sample
         time.sleep(0.06)
         assert player.position_sample == frozen
+
+        # Regressão: desmarcar Loop após ultrapassar a 1ª volta não deve saltar para o fim
+        short_wav = Path(tmp) / "short.wav"
+        short_pcm = pcm16[: int(fs * 0.15)]  # 0.15 s
+        with wave.open(str(short_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(fs)
+            wf.writeframes(short_pcm.tobytes())
+        p_loop = AudioFilePlayer(load_audio_file(short_wav), loop=True, enable_audio_output=False)
+        p_loop.play()
+        time.sleep(0.22)  # ~1.45 voltas
+        p_loop.loop = False
+        pos_after_unloop = p_loop.position_sample
+        assert 0 < pos_after_unloop < p_loop.n_frames, (
+            f"Desmarcar loop após 1ª volta saltou para borda: {pos_after_unloop}/{p_loop.n_frames}"
+        )
+        p_loop.close()
+
+        # Regressão: WAV vazio deve falhar explicitamente
+        empty_wav = Path(tmp) / "empty.wav"
+        with wave.open(str(empty_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(fs)
+            wf.writeframes(b"")
+        try:
+            load_audio_file(empty_wav)
+            raise AssertionError("WAV vazio deveria lançar exceção")
+        except (ValueError, RuntimeError):
+            pass
+
         player.close()
 
         # 2. Carregamento MP3 via ffmpeg (quando disponível)
@@ -363,17 +395,29 @@ def test_audio_file_player_wav_mp3_and_gui() -> None:
             win.video_dock.btn_dock_right.click()
             assert win.plots_host.dockWidgetArea(win.video_dock) == Qt.DockWidgetArea.RightDockWidgetArea
 
-            # Testa modo janela solta Picture-in-Picture (PiP) e retorno ao dock
+            # Testa modo janela solta Picture-in-Picture (PiP), emissão única do sinal e retorno ao dock
+            pip_events: list[bool] = []
+            win.video_dock.pip_toggled.connect(pip_events.append)
+
             win.btn_pip.click()
             app.processEvents()
             assert win.video_dock.isFloating()
             assert win.video_dock.btn_pip.isChecked()
             assert bool(win.video_dock.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+            assert pip_events == [True], f"pip_toggled emitido em duplicidade: {pip_events}"
 
             win.btn_pip.click()
             app.processEvents()
             assert not win.video_dock.isFloating()
             assert not win.video_dock.btn_pip.isChecked()
+            assert not bool(win.video_dock.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+            assert pip_events == [True, False], f"pip_toggled emitido em duplicidade: {pip_events}"
+            win.video_dock.pip_toggled.disconnect(pip_events.append)
+
+            # Regressão: sample_rate inicial diferente de 44100 atualiza rótulo Nyquist no startup
+            win48 = MicOscilloscopeWindow(sample_rate=48000, fft_size=4096, auto_start_audio=False)
+            assert "24.00 kHz" in win48.cmb_fft_mode.itemText(3)
+            win48.close()
 
             # Seek na primeira metade do vídeo (220 Hz = A3)
             win.sld_seek.setValue(2500)

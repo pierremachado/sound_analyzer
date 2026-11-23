@@ -144,7 +144,7 @@ def _probe_has_video(path: Path) -> bool:
 
 
 def _probe_audio_info(path: Path, default_sr: int = 44100) -> tuple[int, int]:
-    """Consulta sample_rate e canais nativos via ffprobe (fallback seguro)."""
+    """Consulta sample_rate e canais nativos via ffprobe (parsing por chave=valor)."""
     if shutil.which("ffprobe") is None:
         return default_sr, 2
     try:
@@ -158,7 +158,7 @@ def _probe_audio_info(path: Path, default_sr: int = 44100) -> tuple[int, int]:
                 "-show_entries",
                 "stream=sample_rate,channels",
                 "-of",
-                "default=noprint_wrappers=1:nokey=1",
+                "default=noprint_wrappers=1:nokey=0",
                 str(path),
             ],
             capture_output=True,
@@ -167,11 +167,21 @@ def _probe_audio_info(path: Path, default_sr: int = 44100) -> tuple[int, int]:
             check=False,
         )
         if res.returncode == 0 and res.stdout:
-            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-            sr = int(lines[0]) if len(lines) >= 1 and lines[0].isdigit() else default_sr
-            ch = int(lines[1]) if len(lines) >= 2 and lines[1].isdigit() else 2
-            sr = sr if 8000 <= sr <= 192000 else default_sr
-            ch = 1 if ch <= 1 else 2
+            sr = default_sr
+            ch = 2
+            for raw_line in res.stdout.splitlines():
+                if "=" not in raw_line:
+                    continue
+                key, val = raw_line.split("=", 1)
+                key = key.strip().lower()
+                val = val.strip()
+                if key == "sample_rate" and val.isdigit():
+                    parsed_sr = int(val)
+                    if 8000 <= parsed_sr <= 192000:
+                        sr = parsed_sr
+                elif key == "channels" and val.isdigit():
+                    parsed_ch = int(val)
+                    ch = 1 if parsed_ch <= 1 else 2
             return sr, ch
     except Exception:
         pass
@@ -183,7 +193,11 @@ def _load_wav_native(path: Path) -> LoadedAudio:
     from scipy.io import wavfile  # type: ignore
 
     sr, data = wavfile.read(str(path))
+    if int(sr) <= 0:
+        raise ValueError(f"Taxa de amostragem inválida no WAV: {sr}")
     arr = np.asarray(data)
+    if arr.size == 0:
+        raise ValueError(f"O arquivo '{path.name}' não contém amostras de áudio válidas.")
 
     if arr.dtype == np.uint8:
         pcm = (arr.astype(np.float32) - 128.0) / 128.0
@@ -201,8 +215,8 @@ def _load_wav_native(path: Path) -> LoadedAudio:
     if pcm.ndim == 1:
         pcm = pcm.reshape(-1, 1)
     elif pcm.shape[1] > 2:
-        # Downmix simples para estéreo se arquivo multicanal
-        pcm = pcm[:, :2].copy()
+        # Delega arquivos multicanal (>2 ch, ex. 5.1) ao ffmpeg para downmix adequado
+        raise ValueError(f"WAV multicanal ({pcm.shape[1]} canais): usar downmix via ffmpeg.")
 
     return LoadedAudio(
         path=path,
@@ -362,7 +376,18 @@ class AudioFilePlayer:
     @loop.setter
     def loop(self, enabled: bool) -> None:
         with self._lock:
-            self._loop = bool(enabled)
+            new_loop = bool(enabled)
+            if new_loop != self._loop and self._playing and self.n_frames > 0:
+                # Re-ancora na posição modular atual preservando a folga exata do buffer
+                now = time.monotonic()
+                elapsed = max(0.0, now - self._anchor_time)
+                unwrapped = self._anchor_sample + int(elapsed * self.sample_rate)
+                ahead = max(0, self._written_samples - unwrapped)
+                cur = unwrapped % self.n_frames if self._loop else min(unwrapped, self.n_frames)
+                self._anchor_sample = cur
+                self._anchor_time = now
+                self._written_samples = cur + ahead
+            self._loop = new_loop
 
     @property
     def position_sample(self) -> int:
@@ -515,6 +540,8 @@ class AudioFilePlayer:
         return np.ascontiguousarray(chunk, dtype="<f4"), end
 
     def _run_pacat_loop(self, start_pos: int) -> None:
+        if self._stop_event.is_set():
+            return
         latency_ms = max(25, min(60, round((self.chunk_frames / self.sample_rate) * 1000 * 1.5)))
         cmd = [
             "pacat",
@@ -567,6 +594,8 @@ class AudioFilePlayer:
             self._cleanup_handles()
 
     def _run_pyaudio_loop(self, start_pos: int) -> None:
+        if self._stop_event.is_set():
+            return
         import pyaudio  # type: ignore
 
         pa = pyaudio.PyAudio()

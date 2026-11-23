@@ -39,7 +39,7 @@ def save_audio_capture(
 ) -> dict[str, Path]:
     """Salva captura em `.wav` (PCM 16-bit), `.mat` (se scipy disponível) e `.npz`.
 
-    Retorna dicionário com os caminhos gerados (`wav`, `mat`/`npz`, `stem`).
+    Retorna dicionário com os caminhos gerados (`wav` e `mat` ou `npz`).
     """
     arr = np.asarray(samples, dtype=np.float64).ravel()
     fs = float(sampling_frequency)
