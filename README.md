@@ -1,0 +1,58 @@
+# Song Analyzer — Osciloscópio Digital & Analisador FFT (Microfone)
+
+Projeto portado e adaptado de `pbl2-pds/tools/octave/uart_oscilloscope.m` e suas dependências para **Python + PySide6 + NumPy**, substituindo a comunicação serial com o Arduino/ATmega2560 pela captura em tempo real do **microfone** (ou do **monitor de áudio do sistema** no PipeWire/PulseAudio).
+
+## Recursos
+
+- **Forma de Onda em Tempo Real (Qt6 QPainter ~33 FPS)**:
+  - Alinhamento automático por **Trigger Auto com histerese** (`detect_signal_trigger`).
+  - Controles de **Janela (Zoom)** e **Pan/Scroll** funcionando ao vivo ou com o sinal pausado.
+  - Alerta visual de **Clipping** quando o sinal atinge `±1.0`.
+- **Espectro de Magnitude FFT em Tempo Real (dBFS)**:
+  - Janela de Hann + espectro unilateral normalizado (`0 dBFS` = senoide de escala cheia) com **interpolação parabólica sub-bin** para precisão de frequência.
+  - Modos de visualização: `0–2 kHz`, `0–5 kHz`, `0–10 kHz`, `0–Nyquist` e **Escala Logarítmica (`20 Hz – 20 kHz`)**.
+  - **Peak Hold** (envelope de picos) com botão de reset.
+- **Telemetria de Áudio**:
+  - Pico FFT + **Nota Musical** mais próxima e desvio em *cents* (`A4 = 440 Hz`).
+  - Frequência fundamental e período via **autocorrelação normalizada por FFT** (evita erro de oitava em sinais com harmônicos).
+  - Nível **RMS (dBFS)**, **Pico (dBFS)**, **Crest Factor (dB)**, **DC Offset**, **ZCR (Hz)** e **Centróide Espectral (Hz)**.
+- **Fontes de Áudio**:
+  - **PipeWire / PulseAudio (`parec`)** em thread dedicada com *ring buffer* contínuo (permite escolher **Microfone Padrão**, **Monitor do Sistema / Áudio do PC** ou dispositivos individuais).
+  - Fallback nativo via **PyAudio** / **sounddevice** caso PipeWire/PulseAudio não esteja ativo.
+- **Captura e Salvamento (`CAPTURAR E SALVAR`)**:
+  - Salva automaticamente `.wav` (PCM 16-bit) e `.mat` (compatível com Octave/MATLAB) em `data/`, além do screenshot `_osc.png` em `outputs/`.
+
+## Como Executar
+
+### Osciloscópio + FFT em Tempo Real
+
+```bash
+cd /home/phiecyn/Projetos/song_analyzer
+python3 mic_oscilloscope.py
+```
+
+### Captura Rápida via Terminal (equivalente ao `uart_capture.m`)
+
+```bash
+python3 mic_capture.py --list-devices
+python3 mic_capture.py --duration 1.0 --plot
+```
+
+### Testes Automatizados
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 tests/test_oscilloscope.py
+```
+
+## Estrutura do Projeto (Mapeamento do Original em Octave)
+
+| Original (`pbl2-pds/tools/octave`) | Novo (`song_analyzer`) | Função |
+|---|---|---|
+| `uart_oscilloscope.m` | `mic_oscilloscope.py` | Interface em tempo real (Onda + FFT + Telemetria + Controles) |
+| `uart_capture.m` | `mic_capture.py` | Captura de bloco e salvamento automático (`.wav` + `.mat`) |
+| `serial(...)` | `src/audio/stream.py` | Stream contínuo de áudio com ring buffer (`parec` / `pyaudio`) |
+| `src/triggering/detectSignalTrigger.m` | `src/triggering/trigger.py` | Trigger automático com histerese adaptado para `[-1, 1]` |
+| `src/triggering/estimateSignalPeriod.m` | `src/triggering/period.py` | Estimativa de fundamental via autocorrelação FFT + cruzamentos |
+| `src/spectral/computeOscilloscopeSpectrum.m` | `src/spectral/spectrum.py` | FFT unilateral com Hann, dBFS e interpolação parabólica |
+| `src/conditioning/*` | `src/metrics/audio_metrics.py` | RMS/Pico dBFS, Crest Factor, ZCR, Clipping e Nota Musical |
+| `tests/testOscilloscope.m` | `tests/test_oscilloscope.py` | Testes unitários de DSP, salvamento e GUI offscreen |
