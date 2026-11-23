@@ -16,19 +16,22 @@ Projeto portado e adaptado de `pbl2-pds/tools/octave/uart_oscilloscope.m` e suas
   - **Nota Musical via Harmônicas** (`estimate_harmonic_pitch`) com desvio em *cents* (`A4 = 440 Hz`) e marcação visual dos harmônicos no espectro — identifica corretamente notas graves mesmo quando o pico FFT dominante cai no 2º, 3º ou 4º harmônico (ou quando a fundamental está atenuada).
   - Pico FFT + frequência fundamental e período via **autocorrelação normalizada por FFT**.
   - Nível **RMS (dBFS)**, **Pico (dBFS)**, **Crest Factor (dB)**, **DC Offset**, **ZCR (Hz)** e **Centróide Espectral (Hz)**.
-- **Fontes de Áudio**:
+- **Fontes de Áudio & Player de Arquivos**:
   - **PipeWire / PulseAudio (`parec`)** em thread dedicada com *ring buffer* contínuo (permite escolher **Microfone Padrão**, **Monitor do Sistema / Áudio do PC** ou dispositivos individuais).
+  - **Player de Áudio Integrado (`.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`)**: abra pelo botão `Abrir Áudio...`, arrastando o arquivo para a janela ou passando o caminho via terminal — reproduz em tempo real (`pacat` / `pyaudio`) com barra de progresso, *scrubbing*, volume e loop enquanto calcula a **FFT instantânea** do momento atual da música.
   - Fallback nativo via **PyAudio** / **sounddevice** caso PipeWire/PulseAudio não esteja ativo.
 - **Captura e Salvamento (`CAPTURAR E SALVAR`)**:
   - Salva automaticamente `.wav` (PCM 16-bit) e `.mat` (compatível com Octave/MATLAB) em `data/`, além do screenshot `_osc.png` em `outputs/`.
 
 ## Como Executar
 
-### Osciloscópio + FFT em Tempo Real
+### Osciloscópio + FFT em Tempo Real (Microfone ou Arquivo de Música)
 
 ```bash
 cd /home/phiecyn/Projetos/song_analyzer
 python3 mic_oscilloscope.py
+# Ou abrir diretamente um arquivo .wav / .mp3 no modo player:
+python3 mic_oscilloscope.py /caminho/para/musica.mp3
 ```
 
 ### Captura Rápida via Terminal (equivalente ao `uart_capture.m`)

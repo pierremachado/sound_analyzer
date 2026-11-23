@@ -12,6 +12,7 @@ em tempo real da entrada de microfone (ou monitor do sistema) em Python + Qt6:
 
 from __future__ import annotations
 
+import argparse
 import math
 from pathlib import Path
 import signal
@@ -19,15 +20,17 @@ import sys
 from typing import Optional
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSlider,
     QSplitter,
@@ -36,7 +39,15 @@ from PySide6.QtWidgets import (
 )
 
 from mic_capture import save_audio_capture
-from src.audio import AudioInputStream, AudioSource, list_audio_inputs
+from src.audio import (
+    SUPPORTED_AUDIO_EXTENSIONS,
+    AudioFilePlayer,
+    AudioInputStream,
+    AudioSource,
+    format_timestamp,
+    list_audio_inputs,
+    load_audio_file,
+)
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
 from src.spectral import (
     HarmonicPitchResult,
@@ -120,6 +131,30 @@ class MicOscilloscopeWindow(QMainWindow):
             QPushButton#btnSave:hover {
                 background-color: #256F3A;
             }
+            QPushButton#btnOpenFile {
+                background-color: #0D4CD9;
+                color: #FFFFFF;
+                border-color: #0A3BA8;
+                font-weight: 600;
+            }
+            QPushButton#btnOpenFile:hover {
+                background-color: #0B3FB8;
+            }
+            QFrame#playerBar {
+                background-color: #E8EEF9;
+                border: 1px solid #BFD0EC;
+                border-radius: 6px;
+            }
+            QPushButton#btnPlayPause {
+                background-color: #0D4CD9;
+                color: #FFFFFF;
+                border-color: #0A3BA8;
+                font-weight: bold;
+                min-width: 96px;
+            }
+            QPushButton#btnPlayPause:hover {
+                background-color: #0B3FB8;
+            }
             QFrame#telemetryPanel {
                 background-color: #1A1F29;
                 border: 1px solid #2D3748;
@@ -128,12 +163,18 @@ class MicOscilloscopeWindow(QMainWindow):
             """
         )
 
+        self.setAcceptDrops(True)
+
+        self._mic_sample_rate = int(sample_rate)
         self.sample_rate = int(sample_rate)
         self.fft_size = int(fft_size)
         self.sources: list[AudioSource] = []
         self.stream: Optional[AudioInputStream] = None
+        self.player: Optional[AudioFilePlayer] = None
 
         self._last_frame_counter = -1
+        self._last_player_sample = -1
+        self._is_scrubbing = False
         self._samples: Optional[np.ndarray] = None
         self._trig: Optional[TriggerResult] = None
         self._per: Optional[PeriodResult] = None
@@ -174,6 +215,11 @@ class MicOscilloscopeWindow(QMainWindow):
         self.btn_refresh_src = QPushButton("Atualizar")
         self.btn_refresh_src.clicked.connect(self._on_refresh_sources)
 
+        self.btn_open_file = QPushButton("Abrir Áudio...")
+        self.btn_open_file.setObjectName("btnOpenFile")
+        self.btn_open_file.setToolTip("Abre um arquivo .wav, .mp3, .flac ou .ogg para análise em tempo real")
+        self.btn_open_file.clicked.connect(self._on_open_file_dialog)
+
         lbl_fft_mode = QLabel("Faixa FFT:")
         lbl_fft_mode.setStyleSheet("font-weight: 600; margin-left: 8px;")
         self.cmb_fft_mode = QComboBox()
@@ -201,6 +247,7 @@ class MicOscilloscopeWindow(QMainWindow):
         top_bar.addWidget(lbl_src)
         top_bar.addWidget(self.cmb_source, 1)
         top_bar.addWidget(self.btn_refresh_src)
+        top_bar.addWidget(self.btn_open_file)
         top_bar.addWidget(lbl_fft_mode)
         top_bar.addWidget(self.cmb_fft_mode)
         top_bar.addWidget(lbl_fft_size)
@@ -208,6 +255,69 @@ class MicOscilloscopeWindow(QMainWindow):
         top_bar.addWidget(self.chk_peak_hold)
         top_bar.addWidget(self.btn_reset_peak)
         root.addLayout(top_bar)
+
+        # --- 1.5 BARRA DO PLAYER DE ARQUIVO (.WAV / .MP3) ---
+        self.player_bar = QFrame()
+        self.player_bar.setObjectName("playerBar")
+        p_layout = QHBoxLayout(self.player_bar)
+        p_layout.setContentsMargins(10, 6, 10, 6)
+        p_layout.setSpacing(8)
+
+        self.btn_play_pause = QPushButton("▶ Tocar")
+        self.btn_play_pause.setObjectName("btnPlayPause")
+        self.btn_play_pause.clicked.connect(self._on_play_pause_clicked)
+
+        self.btn_stop_file = QPushButton("⏹")
+        self.btn_stop_file.setToolTip("Parar e voltar ao início")
+        self.btn_stop_file.setFixedWidth(34)
+        self.btn_stop_file.clicked.connect(self._on_stop_file_clicked)
+
+        self.lbl_track_name = QLabel("")
+        self.lbl_track_name.setStyleSheet("font-weight: 600; color: #1E293B;")
+        self.lbl_track_name.setMaximumWidth(260)
+
+        self.sld_seek = QSlider(Qt.Orientation.Horizontal)
+        self.sld_seek.setRange(0, 10000)
+        self.sld_seek.setValue(0)
+        self.sld_seek.sliderPressed.connect(self._on_seek_pressed)
+        self.sld_seek.sliderMoved.connect(self._on_seek_moved)
+        self.sld_seek.sliderReleased.connect(self._on_seek_released)
+        self.sld_seek.valueChanged.connect(self._on_seek_value_changed)
+
+        mono_time = QFont("Monospace", 9)
+        mono_time.setStyleHint(QFont.StyleHint.TypeWriter)
+        self.lbl_time = QLabel("00:00 / 00:00")
+        self.lbl_time.setFont(mono_time)
+        self.lbl_time.setMinimumWidth(98)
+
+        lbl_vol = QLabel("Vol:")
+        lbl_vol.setStyleSheet("font-weight: 600; margin-left: 4px;")
+        self.sld_volume = QSlider(Qt.Orientation.Horizontal)
+        self.sld_volume.setRange(0, 100)
+        self.sld_volume.setValue(85)
+        self.sld_volume.setFixedWidth(84)
+        self.sld_volume.valueChanged.connect(self._on_volume_changed)
+        self.lbl_vol = QLabel("85%")
+        self.lbl_vol.setMinimumWidth(34)
+
+        self.chk_loop = QCheckBox("Loop")
+        self.chk_loop.toggled.connect(self._on_loop_toggled)
+
+        self.btn_close_file = QPushButton("Voltar p/ Mic")
+        self.btn_close_file.clicked.connect(lambda: self._exit_file_mode(restart_mic=True))
+
+        p_layout.addWidget(self.btn_play_pause)
+        p_layout.addWidget(self.btn_stop_file)
+        p_layout.addWidget(self.lbl_track_name)
+        p_layout.addWidget(self.sld_seek, 1)
+        p_layout.addWidget(self.lbl_time)
+        p_layout.addWidget(lbl_vol)
+        p_layout.addWidget(self.sld_volume)
+        p_layout.addWidget(self.lbl_vol)
+        p_layout.addWidget(self.chk_loop)
+        p_layout.addWidget(self.btn_close_file)
+        self.player_bar.setVisible(False)
+        root.addWidget(self.player_bar)
 
         # --- 2. GRÁFICOS PRINCIPAIS (ONDA À ESQUERDA + FFT À DIREITA) ---
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -315,6 +425,212 @@ class MicOscilloscopeWindow(QMainWindow):
             self.stream.stop()
             self.stream = None
 
+    def _close_player(self) -> None:
+        if self.player is not None:
+            self.player.close()
+            self.player = None
+
+    def _apply_sample_rate(self, sr: int) -> None:
+        self.sample_rate = max(8000, int(sr))
+        nyq_khz = self.sample_rate / 2000.0
+        self.cmb_fft_mode.setItemText(3, f"0 - Nyquist ({nyq_khz:.2f} kHz)")
+        self.lbl_panel_title.setText(
+            f"Telemetria de Áudio em Tempo Real (fs = {self.sample_rate} Hz | Afinação A4 = 440 Hz)"
+        )
+        self._update_zoom_label()
+
+    def _sync_player_buttons(self) -> None:
+        if self.player is None:
+            return
+        playing = self.player.is_playing
+        self.btn_play_pause.setText("⏸ Pausar" if playing else "▶ Tocar")
+        self.btn_pause.blockSignals(True)
+        self.btn_pause.setChecked(not playing)
+        self.btn_pause.setText("PAUSAR / CONTINUAR" if playing else "PAUSADO (CLIQUE P/ CONTINUAR)")
+        self.btn_pause.blockSignals(False)
+
+    def _update_player_time_ui(self, sample_idx: int) -> None:
+        if self.player is None:
+            return
+        n_frames = max(1, self.player.n_frames)
+        cur_sec = sample_idx / max(1, self.player.sample_rate)
+        self.lbl_time.setText(f"{format_timestamp(cur_sec)} / {format_timestamp(self.player.duration_sec)}")
+        if not self._is_scrubbing:
+            slider_val = int(round((min(sample_idx, n_frames) / n_frames) * self.sld_seek.maximum()))
+            self.sld_seek.blockSignals(True)
+            self.sld_seek.setValue(slider_val)
+            self.sld_seek.blockSignals(False)
+
+    def _on_open_file_dialog(self) -> None:
+        exts = " ".join(f"*{ext}" for ext in SUPPORTED_AUDIO_EXTENSIONS)
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Abrir Arquivo de Áudio",
+            str(BASE_DIR),
+            f"Arquivos de Áudio ({exts});;WAV (*.wav);;MP3 (*.mp3);;Todos os Arquivos (*)",
+        )
+        if not file_path:
+            return
+        try:
+            self.open_audio_file(file_path, auto_play=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao Abrir Áudio", str(exc))
+
+    def open_audio_file(
+        self,
+        file_path: Path | str,
+        auto_play: bool = True,
+        enable_audio_output: bool = True,
+    ) -> None:
+        """Carrega um arquivo .wav/.mp3 e entra no modo Player com FFT instantânea."""
+        audio = load_audio_file(file_path, default_sample_rate=self._mic_sample_rate)
+
+        self._stop_stream()
+        self._close_player()
+
+        self.player = AudioFilePlayer(
+            audio=audio,
+            volume=self.sld_volume.value() / 100.0,
+            loop=self.chk_loop.isChecked(),
+            chunk_frames=DEFAULT_CHUNK_SIZE,
+            enable_audio_output=enable_audio_output,
+        )
+        self._apply_sample_rate(audio.sample_rate)
+        self._peak_hold_dbfs = None
+        self._last_player_sample = -1
+        self._is_scrubbing = False
+
+        ch_txt = "Mono" if audio.channels == 1 else "Stereo"
+        name_txt = audio.path.name
+        if len(name_txt) > 30:
+            name_txt = name_txt[:27] + "..."
+        self.lbl_track_name.setText(f"{name_txt} ({audio.sample_rate / 1000.0:.1f} kHz · {ch_txt})")
+        self.lbl_track_name.setToolTip(str(audio.path))
+        self.player_bar.setVisible(True)
+        self.setWindowTitle(f"Song Analyzer — Player FFT: {audio.path.name}")
+
+        # Mostra imediatamente o espectro instantâneo do início da faixa
+        init_win, pos = self.player.get_window(self.fft_size)
+        self._last_player_sample = pos
+        self._update_player_time_ui(pos)
+        self.process_frame(init_win)
+
+        if auto_play:
+            self.player.play()
+            if not self._timer.isActive():
+                self._timer.start()
+        self._sync_player_buttons()
+
+    def _exit_file_mode(self, restart_mic: bool = True) -> None:
+        self._close_player()
+        self.player_bar.setVisible(False)
+        self._apply_sample_rate(self._mic_sample_rate)
+        self.setWindowTitle("Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone)")
+        self._peak_hold_dbfs = None
+        self._last_player_sample = -1
+        self._is_scrubbing = False
+
+        if restart_mic:
+            self.btn_pause.blockSignals(True)
+            self.btn_pause.setChecked(False)
+            self.btn_pause.setText("PAUSAR / CONTINUAR")
+            self.btn_pause.blockSignals(False)
+            self._start_selected_source()
+            if not self._timer.isActive():
+                self._timer.start()
+
+    def _on_play_pause_clicked(self) -> None:
+        if self.player is None:
+            return
+        if self.player.is_playing:
+            self.player.pause()
+        else:
+            if self.player.finished or self.player.position_sample >= self.player.n_frames:
+                self.player.seek_sample(0)
+            self.player.play()
+            if not self._timer.isActive():
+                self._timer.start()
+        self._sync_player_buttons()
+
+    def _on_stop_file_clicked(self) -> None:
+        if self.player is None:
+            return
+        self.player.stop()
+        self._sync_player_buttons()
+        self._update_player_time_ui(0)
+        win = self.player.get_window_at(0, self.fft_size)
+        self._last_player_sample = 0
+        self.process_frame(win)
+
+    def _slider_to_sample(self, slider_val: int) -> int:
+        if self.player is None or self.player.n_frames <= 1:
+            return 0
+        frac = slider_val / max(1, self.sld_seek.maximum())
+        return int(round(frac * (self.player.n_frames - 1)))
+
+    def _on_seek_pressed(self) -> None:
+        self._is_scrubbing = True
+
+    def _on_seek_moved(self, slider_val: int) -> None:
+        if self.player is None:
+            return
+        target = self._slider_to_sample(slider_val)
+        cur_sec = target / max(1, self.player.sample_rate)
+        self.lbl_time.setText(f"{format_timestamp(cur_sec)} / {format_timestamp(self.player.duration_sec)}")
+        win = self.player.get_window_at(target, self.fft_size)
+        self._last_player_sample = target
+        self.process_frame(win)
+
+    def _on_seek_released(self) -> None:
+        self._is_scrubbing = False
+        if self.player is None:
+            return
+        target = self._slider_to_sample(self.sld_seek.value())
+        self.player.seek_sample(target)
+        self._update_player_time_ui(target)
+        win = self.player.get_window_at(target, self.fft_size)
+        self._last_player_sample = target
+        self.process_frame(win)
+
+    def _on_seek_value_changed(self, slider_val: int) -> None:
+        # Permite clique direto na trilha do slider ou setas do teclado
+        if self.player is None or self._is_scrubbing:
+            return
+        target = self._slider_to_sample(slider_val)
+        self.player.seek_sample(target)
+        self._update_player_time_ui(target)
+        win = self.player.get_window_at(target, self.fft_size)
+        self._last_player_sample = target
+        self.process_frame(win)
+
+    def _on_volume_changed(self, value: int) -> None:
+        self.lbl_vol.setText(f"{value}%")
+        if self.player is not None:
+            self.player.volume = value / 100.0
+
+    def _on_loop_toggled(self, checked: bool) -> None:
+        if self.player is not None:
+            self.player.loop = checked
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS:
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                p = Path(url.toLocalFile())
+                if p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS:
+                    try:
+                        self.open_audio_file(p, auto_play=True)
+                    except Exception as exc:
+                        QMessageBox.critical(self, "Erro ao Abrir Áudio", str(exc))
+                    return
+
     def _start_selected_source(self) -> None:
         self._stop_stream()
         idx = self.cmb_source.currentIndex()
@@ -340,10 +656,13 @@ class MicOscilloscopeWindow(QMainWindow):
     def _on_refresh_sources(self) -> None:
         was_paused = self.btn_pause.isChecked()
         self._populate_sources()
-        if not was_paused:
+        if self.player is None and not was_paused:
             self._start_selected_source()
 
     def _on_source_changed(self, _index: int) -> None:
+        if self.player is not None:
+            self._exit_file_mode(restart_mic=True)
+            return
         if not self.btn_pause.isChecked():
             self._start_selected_source()
 
@@ -361,6 +680,12 @@ class MicOscilloscopeWindow(QMainWindow):
         self.sld_win.blockSignals(False)
         self._update_zoom_label()
 
+        if self.player is not None:
+            samples, pos = self.player.get_window(self.fft_size)
+            self._last_player_sample = pos
+            self.process_frame(samples)
+            return
+
         if not self.btn_pause.isChecked() and self.stream is not None:
             self._start_selected_source()
 
@@ -374,6 +699,18 @@ class MicOscilloscopeWindow(QMainWindow):
         self._redraw_current_frame()
 
     def _on_pause_toggled(self, paused: bool) -> None:
+        if self.player is not None:
+            if paused:
+                self.player.pause()
+            else:
+                if self.player.finished or self.player.position_sample >= self.player.n_frames:
+                    self.player.seek_sample(0)
+                self.player.play()
+                if not self._timer.isActive():
+                    self._timer.start()
+            self._sync_player_buttons()
+            return
+
         if paused:
             self._stop_stream()
             self.btn_pause.setText("PAUSADO (CLIQUE P/ CONTINUAR)")
@@ -390,6 +727,26 @@ class MicOscilloscopeWindow(QMainWindow):
         self.lbl_win_val.setText(f"{win_ms:.1f} ms")
 
     def _on_tick(self) -> None:
+        if self.player is not None:
+            if self.player.last_error:
+                self.txt_left.setText(f"Erro na reprodução do arquivo:\n{self.player.last_error}")
+                self._sync_player_buttons()
+                return
+
+            if not self.player.is_playing:
+                if self.player.finished:
+                    self._update_player_time_ui(self.player.n_frames)
+                    self._sync_player_buttons()
+                return
+
+            if not self._is_scrubbing:
+                samples, pos = self.player.get_window(self.fft_size)
+                self._update_player_time_ui(pos)
+                if pos != self._last_player_sample:
+                    self._last_player_sample = pos
+                    self.process_frame(samples)
+            return
+
         if self.btn_pause.isChecked() or self.stream is None:
             return
 
@@ -454,7 +811,7 @@ class MicOscilloscopeWindow(QMainWindow):
 
         mode_idx = max(0, min(self.cmb_fft_mode.currentIndex(), len(FFT_VIEW_MODES) - 1))
         _, f_min, f_max_mode, is_log = FFT_VIEW_MODES[mode_idx]
-        f_max = min(f_max_mode, self.sample_rate / 2.0)
+        f_max = (self.sample_rate / 2.0) if mode_idx == 3 else min(f_max_mode, self.sample_rate / 2.0)
 
         peak_label = ""
         if math.isfinite(self._spec.peak_frequency) and self._spec.peak_dbfs > -95.0:
@@ -534,11 +891,22 @@ class MicOscilloscopeWindow(QMainWindow):
         )
 
         clip_txt = "ALERTA: CLIPPING!" if metrics.is_clipping else "OK (sem clipping)"
-        src_label = self.stream.source.label if self.stream is not None else self.cmb_source.currentText()
+        if self.player is not None:
+            pos_str = format_timestamp(self.player.position_sec)
+            dur_str = format_timestamp(self.player.duration_sec)
+            src_label = f"{self.player.audio.path.name} ({pos_str}/{dur_str})"
+            active_prefix = "ARQUIVO ATIVO    "
+        else:
+            src_label = self.stream.source.label if self.stream is not None else self.cmb_source.currentText()
+            active_prefix = "ENTRADA ATIVA    "
         if len(src_label) > 46:
             src_label = src_label[:43] + "..."
 
-        status_line = f"SALVO EM         : {self._status_flash_text}" if self._status_flash_text else f"ENTRADA ATIVA    : {src_label}"
+        status_line = (
+            f"SALVO EM         : {self._status_flash_text}"
+            if self._status_flash_text
+            else f"{active_prefix}: {src_label}"
+        )
 
         self.txt_right.setText(
             f"NÍVEL RMS / PICO : RMS = {metrics.rms_dbfs:6.1f} dBFS | Pico = {metrics.peak_dbfs:6.1f} dBFS\n"
@@ -551,7 +919,10 @@ class MicOscilloscopeWindow(QMainWindow):
         if self._samples is None or self._samples.size == 0:
             return
 
-        src_label = self.stream.source.label if self.stream is not None else self.cmb_source.currentText()
+        if self.player is not None:
+            src_label = f"Arquivo: {self.player.audio.path.name} @ {format_timestamp(self.player.position_sec)}"
+        else:
+            src_label = self.stream.source.label if self.stream is not None else self.cmb_source.currentText()
         saved = save_audio_capture(
             self._samples,
             self.sample_rate,
@@ -582,18 +953,38 @@ class MicOscilloscopeWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self._timer.stop()
         self._stop_stream()
+        self._close_player()
         super().closeEvent(event)
 
 
 def main() -> None:
-    app = QApplication(sys.argv)
+    parser = argparse.ArgumentParser(
+        description="Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone ou Arquivo de Áudio)."
+    )
+    parser.add_argument(
+        "audio_file",
+        nargs="?",
+        default=None,
+        help="Opcional: caminho para um arquivo .wav/.mp3 para abrir diretamente no modo player.",
+    )
+    args, qt_args = parser.parse_known_args()
+
+    app = QApplication([sys.argv[0], *qt_args])
     # Permite encerrar limpo com Ctrl+C no terminal
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     sig_timer = QTimer()
     sig_timer.start(200)
     sig_timer.timeout.connect(lambda: None)
 
-    window = MicOscilloscopeWindow()
+    window = MicOscilloscopeWindow(auto_start_audio=(args.audio_file is None))
+    if args.audio_file:
+        try:
+            window.open_audio_file(args.audio_file, auto_play=True)
+        except Exception as exc:
+            QMessageBox.critical(window, "Erro ao Abrir Áudio", str(exc))
+            window._start_selected_source()
+            window._timer.start()
+
     window.show()
     sys.exit(app.exec())
 

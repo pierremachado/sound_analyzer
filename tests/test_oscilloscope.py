@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
+import wave
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from mic_capture import save_audio_capture
+from src.audio import AudioFilePlayer, load_audio_file
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
 from src.spectral import compute_oscilloscope_spectrum, estimate_harmonic_pitch
 from src.triggering import detect_signal_trigger, estimate_signal_period
@@ -200,6 +205,101 @@ def test_save_capture_and_gui_offscreen() -> None:
     app.processEvents()
 
 
+def test_audio_file_player_wav_mp3_and_gui() -> None:
+    """Testa carregamento de .wav e .mp3, reprodução sincronizada, seek e GUI player."""
+    fs = 44100
+    dur_half = 0.5  # 0.5s em 220 Hz (A3) + 0.5s em 660 Hz (E5)
+    n_half = int(fs * dur_half)
+    t_half = np.arange(n_half, dtype=np.float64) / fs
+
+    part1 = 0.6 * np.sin(2.0 * np.pi * 220.0 * t_half)
+    part2 = 0.6 * np.sin(2.0 * np.pi * 660.0 * t_half)
+    mono = np.concatenate((part1, part2))
+    # Cria estéreo int16
+    stereo = np.stack((mono, mono), axis=1)
+    pcm16 = np.clip(np.round(stereo * 32767.0), -32768, 32767).astype("<i2")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = Path(tmp) / "two_tones.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(fs)
+            wf.writeframes(pcm16.tobytes())
+
+        # 1. Carregamento WAV + janelas instantâneas via seek
+        loaded_wav = load_audio_file(wav_path)
+        assert loaded_wav.sample_rate == fs
+        assert loaded_wav.channels == 2
+        assert abs(loaded_wav.duration_sec - 1.0) < 0.01
+
+        player = AudioFilePlayer(loaded_wav, enable_audio_output=False)
+        player.seek_seconds(0.25)
+        win1, _ = player.get_window(4096)
+        spec1 = compute_oscilloscope_spectrum(win1, fs)
+        assert abs(spec1.peak_frequency - 220.0) < 1.0, f"Esperado ~220 Hz, obtido {spec1.peak_frequency}"
+
+        player.seek_seconds(0.75)
+        win2, _ = player.get_window(4096)
+        spec2 = compute_oscilloscope_spectrum(win2, fs)
+        assert abs(spec2.peak_frequency - 660.0) < 1.0, f"Esperado ~660 Hz, obtido {spec2.peak_frequency}"
+
+        # Testa avanço em tempo real (modo relógio silencioso) + pausa
+        player.seek_seconds(0.0)
+        player.play()
+        time.sleep(0.12)
+        pos_after = player.position_sec
+        player.pause()
+        assert pos_after > 0.04, f"Posição não avançou durante reprodução: {pos_after}"
+        frozen = player.position_sample
+        time.sleep(0.06)
+        assert player.position_sample == frozen
+        player.close()
+
+        # 2. Carregamento MP3 via ffmpeg (quando disponível)
+        if shutil.which("ffmpeg") is not None:
+            mp3_path = Path(tmp) / "two_tones.mp3"
+            enc = subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-i", str(wav_path), "-b:a", "192k", str(mp3_path)],
+                check=False,
+            )
+            assert enc.returncode == 0 and mp3_path.exists()
+            loaded_mp3 = load_audio_file(mp3_path)
+            assert loaded_mp3.sample_rate == fs
+            assert loaded_mp3.duration_sec > 0.9
+            p_mp3 = AudioFilePlayer(loaded_mp3, enable_audio_output=False)
+            p_mp3.seek_seconds(0.25)
+            w_mp3, _ = p_mp3.get_window(4096)
+            assert abs(compute_oscilloscope_spectrum(w_mp3, fs).peak_frequency - 220.0) < 2.0
+            p_mp3.close()
+
+        # 3. Integração GUI offscreen no modo Player
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from mic_oscilloscope import MicOscilloscopeWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = MicOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False)
+        win.open_audio_file(wav_path, auto_play=False, enable_audio_output=False)
+        assert win.player is not None
+        assert not win.player_bar.isHidden()
+
+        # Simula seek para a segunda metade (660 Hz = E5)
+        win.sld_seek.setValue(7500)
+        assert win._pitch is not None and win._pitch.valid
+        assert frequency_to_musical_note(win._pitch.fundamental_hz).note_name == "E5"
+
+        pm = win.grab()
+        assert pm.width() > 0 and pm.height() > 0
+
+        win._exit_file_mode(restart_mic=False)
+        assert win.player is None
+        assert win.player_bar.isHidden()
+        win.close()
+        app.processEvents()
+
+
 def main() -> None:
     test_trigger_and_period_sine_440hz()
     test_period_complex_harmonic_tone()
@@ -207,6 +307,7 @@ def main() -> None:
     test_audio_metrics_and_musical_notes()
     test_harmonic_pitch_low_notes_and_edge_cases()
     test_save_capture_and_gui_offscreen()
+    test_audio_file_player_wav_mp3_and_gui()
     print("Todos os testes do Song Analyzer passaram com sucesso!")
 
 
