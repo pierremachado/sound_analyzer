@@ -1,7 +1,9 @@
-"""Captura de áudio em tempo real e player de arquivos (.wav, .mp3) sincronizado."""
+"""Captura de áudio em tempo real e player de arquivos de áudio/vídeo sincronizado."""
 
 from .file_player import (
     SUPPORTED_AUDIO_EXTENSIONS,
+    SUPPORTED_MEDIA_EXTENSIONS,
+    SUPPORTED_VIDEO_EXTENSIONS,
     AudioFilePlayer,
     LoadedAudio,
     format_timestamp,
@@ -15,6 +17,8 @@ __all__ = [
     "AudioSource",
     "LoadedAudio",
     "SUPPORTED_AUDIO_EXTENSIONS",
+    "SUPPORTED_MEDIA_EXTENSIONS",
+    "SUPPORTED_VIDEO_EXTENSIONS",
     "format_timestamp",
     "list_audio_inputs",
     "load_audio_file",

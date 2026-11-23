@@ -17,9 +17,10 @@ import math
 from pathlib import Path
 import signal
 import sys
+import time
 from typing import Optional
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -38,12 +39,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PySide6.QtMultimediaWidgets import QVideoWidget
+
+    _HAS_QT_MULTIMEDIA = True
+except Exception:
+    QAudioOutput = None  # type: ignore[assignment]
+    QMediaPlayer = None  # type: ignore[assignment]
+    QVideoWidget = None  # type: ignore[assignment]
+    _HAS_QT_MULTIMEDIA = False
+
 from mic_capture import save_audio_capture
 from src.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
+    SUPPORTED_MEDIA_EXTENSIONS,
+    SUPPORTED_VIDEO_EXTENSIONS,
     AudioFilePlayer,
     AudioInputStream,
     AudioSource,
+    LoadedAudio,
     format_timestamp,
     list_audio_inputs,
     load_audio_file,
@@ -155,6 +170,11 @@ class MicOscilloscopeWindow(QMainWindow):
             QPushButton#btnPlayPause:hover {
                 background-color: #0B3FB8;
             }
+            QFrame#videoMiniplayer {
+                background-color: #0F172A;
+                border: 1px solid #334155;
+                border-radius: 6px;
+            }
             QFrame#telemetryPanel {
                 background-color: #1A1F29;
                 border: 1px solid #2D3748;
@@ -171,6 +191,13 @@ class MicOscilloscopeWindow(QMainWindow):
         self.sources: list[AudioSource] = []
         self.stream: Optional[AudioInputStream] = None
         self.player: Optional[AudioFilePlayer] = None
+        self._loaded_audio: Optional[LoadedAudio] = None
+        self._using_video_clock = False
+        self._media_player = None
+        self._audio_output = None
+        self._qt_last_pos_ms = 0
+        self._qt_last_pos_time = 0.0
+        self._last_video_scrub_time = 0.0
 
         self._last_frame_counter = -1
         self._last_player_sample = -1
@@ -215,9 +242,12 @@ class MicOscilloscopeWindow(QMainWindow):
         self.btn_refresh_src = QPushButton("Atualizar")
         self.btn_refresh_src.clicked.connect(self._on_refresh_sources)
 
-        self.btn_open_file = QPushButton("Abrir Áudio...")
+        self.btn_open_file = QPushButton("Abrir Áudio/Vídeo...")
         self.btn_open_file.setObjectName("btnOpenFile")
-        self.btn_open_file.setToolTip("Abre um arquivo .wav, .mp3, .flac ou .ogg para análise em tempo real")
+        self.btn_open_file.setToolTip(
+            "Abre um arquivo de áudio (.wav, .mp3, .flac, .ogg, .m4a, .aac, .aiff, .opus...) "
+            "ou vídeo (.mp4, .mkv, .webm, .mov, .avi...) para análise FFT em tempo real"
+        )
         self.btn_open_file.clicked.connect(self._on_open_file_dialog)
 
         lbl_fft_mode = QLabel("Faixa FFT:")
@@ -303,6 +333,12 @@ class MicOscilloscopeWindow(QMainWindow):
         self.chk_loop = QCheckBox("Loop")
         self.chk_loop.toggled.connect(self._on_loop_toggled)
 
+        self.chk_show_video = QCheckBox("Vídeo")
+        self.chk_show_video.setChecked(True)
+        self.chk_show_video.setToolTip("Mostrar ou ocultar o miniplayer de vídeo")
+        self.chk_show_video.toggled.connect(self._on_show_video_toggled)
+        self.chk_show_video.setVisible(False)
+
         self.btn_close_file = QPushButton("Voltar p/ Mic")
         self.btn_close_file.clicked.connect(lambda: self._exit_file_mode(restart_mic=True))
 
@@ -315,19 +351,59 @@ class MicOscilloscopeWindow(QMainWindow):
         p_layout.addWidget(self.sld_volume)
         p_layout.addWidget(self.lbl_vol)
         p_layout.addWidget(self.chk_loop)
+        p_layout.addWidget(self.chk_show_video)
         p_layout.addWidget(self.btn_close_file)
         self.player_bar.setVisible(False)
         root.addWidget(self.player_bar)
 
-        # --- 2. GRÁFICOS PRINCIPAIS (ONDA À ESQUERDA + FFT À DIREITA) ---
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        # --- 2. GRÁFICOS PRINCIPAIS (ONDA + FFT) E MINIPLAYER DE VÍDEO COMPACTO AO LADO ---
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.wave_plot = WaveformPlotWidget()
         self.fft_plot = SpectrumPlotWidget()
-        splitter.addWidget(self.wave_plot)
-        splitter.addWidget(self.fft_plot)
-        splitter.setStretchFactor(0, 58)
-        splitter.setStretchFactor(1, 42)
-        root.addWidget(splitter, 1)
+        self.main_splitter.addWidget(self.wave_plot)
+        self.main_splitter.addWidget(self.fft_plot)
+
+        self.video_container = QFrame()
+        self.video_container.setObjectName("videoMiniplayer")
+        self.video_container.setMinimumWidth(180)
+        self.video_container.setMaximumWidth(420)
+        v_layout = QVBoxLayout(self.video_container)
+        v_layout.setContentsMargins(6, 6, 6, 6)
+        v_layout.setSpacing(4)
+
+        lbl_vid_title = QLabel("Miniplayer de Vídeo")
+        lbl_vid_title.setStyleSheet("color: #CBD5E1; font-weight: 600; font-size: 11px;")
+        lbl_vid_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        v_layout.addWidget(lbl_vid_title)
+
+        if _HAS_QT_MULTIMEDIA:
+            self.video_widget = QVideoWidget()
+            self.video_widget.setMinimumSize(168, 110)
+            self.video_widget.setStyleSheet("background-color: #020617;")
+            v_layout.addWidget(self.video_widget, 1)
+
+            self._media_player = QMediaPlayer(self)
+            self._audio_output = QAudioOutput(self)
+            self._media_player.setAudioOutput(self._audio_output)
+            self._media_player.setVideoOutput(self.video_widget)
+            self._media_player.mediaStatusChanged.connect(self._on_media_status_changed)
+            self._media_player.playbackStateChanged.connect(lambda _s: self._sync_player_buttons())
+            self._media_player.errorOccurred.connect(self._on_media_error)
+        else:
+            self.video_widget = None
+            lbl_no_vid = QLabel("QtMultimedia indisponível")
+            lbl_no_vid.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            lbl_no_vid.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            v_layout.addWidget(lbl_no_vid, 1)
+
+        self.video_container.setVisible(False)
+        self.main_splitter.addWidget(self.video_container)
+
+        # Prioridade visual para os gráficos (Onda + FFT ~82%, miniplayer ~18% quando aberto)
+        self.main_splitter.setStretchFactor(0, 48)
+        self.main_splitter.setStretchFactor(1, 36)
+        self.main_splitter.setStretchFactor(2, 16)
+        root.addWidget(self.main_splitter, 1)
 
         # --- 3. PAINEL ESCURO DE TELEMETRIA DE ÁUDIO ---
         pnl = QFrame()
@@ -429,6 +505,132 @@ class MicOscilloscopeWindow(QMainWindow):
         if self.player is not None:
             self.player.close()
             self.player = None
+        if self._media_player is not None:
+            try:
+                self._media_player.stop()
+                self._media_player.setSource(QUrl())
+            except Exception:
+                pass
+        self._using_video_clock = False
+        self._loaded_audio = None
+        self._qt_last_pos_ms = 0
+        self._qt_last_pos_time = 0.0
+
+    def _has_media_open(self) -> bool:
+        return self._loaded_audio is not None
+
+    def _is_media_playing(self) -> bool:
+        if self._using_video_clock and self._media_player is not None:
+            return self._media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if self.player is not None:
+            return self.player.is_playing
+        return False
+
+    def _current_media_sample(self) -> int:
+        if self._loaded_audio is None:
+            return 0
+        if self._using_video_clock and self._media_player is not None:
+            qt_ms = int(self._media_player.position())
+            now = time.monotonic()
+            if self._is_media_playing():
+                if qt_ms != self._qt_last_pos_ms or self._qt_last_pos_time <= 0.0:
+                    self._qt_last_pos_ms = qt_ms
+                    self._qt_last_pos_time = now
+                    eff_ms = float(qt_ms)
+                else:
+                    # Interpolação limitada (<= 60 ms) entre atualizações do backend Qt
+                    eff_ms = float(qt_ms) + min(60.0, (now - self._qt_last_pos_time) * 1000.0)
+            else:
+                self._qt_last_pos_ms = qt_ms
+                self._qt_last_pos_time = now
+                eff_ms = float(qt_ms)
+            sample = int(round((eff_ms / 1000.0) * self._loaded_audio.sample_rate))
+            return max(0, min(sample, self._loaded_audio.n_frames))
+        if self.player is not None:
+            return self.player.position_sample
+        return 0
+
+    def _current_media_sec(self) -> float:
+        if self._loaded_audio is None:
+            return 0.0
+        return self._current_media_sample() / max(1, self._loaded_audio.sample_rate)
+
+    def _media_play(self) -> None:
+        if self._loaded_audio is None:
+            return
+        if self._using_video_clock and self._media_player is not None:
+            if (
+                self._media_player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+                or self._current_media_sample() >= self._loaded_audio.n_frames
+            ):
+                self._media_player.setPosition(0)
+            self._qt_last_pos_time = time.monotonic()
+            self._media_player.play()
+        elif self.player is not None:
+            if self.player.finished or self.player.position_sample >= self.player.n_frames:
+                self.player.seek_sample(0)
+            self.player.play()
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _media_pause(self) -> None:
+        if self._using_video_clock and self._media_player is not None:
+            self._media_player.pause()
+        elif self.player is not None:
+            self.player.pause()
+
+    def _media_stop(self) -> None:
+        if self._using_video_clock and self._media_player is not None:
+            # Pausa em 0 ms em vez de stop() para manter o 1º frame visível no miniplayer
+            self._media_player.pause()
+            self._media_player.setPosition(0)
+            self._qt_last_pos_ms = 0
+            self._qt_last_pos_time = time.monotonic()
+        elif self.player is not None:
+            self.player.stop()
+
+    def _media_seek_sample(self, target_sample: int) -> None:
+        if self._loaded_audio is None:
+            return
+        clamped = max(0, min(int(target_sample), max(0, self._loaded_audio.n_frames - 1)))
+        if self._using_video_clock and self._media_player is not None:
+            target_ms = int(round((clamped / max(1, self._loaded_audio.sample_rate)) * 1000.0))
+            self._media_player.setPosition(target_ms)
+            self._qt_last_pos_ms = target_ms
+            self._qt_last_pos_time = time.monotonic()
+        elif self.player is not None:
+            self.player.seek_sample(clamped)
+
+    def _apply_splitter_proportions(self, show_video: bool) -> None:
+        total_w = max(800, self.main_splitter.width(), self.width() - 28)
+        if show_video:
+            vid_w = max(190, min(260, int(total_w * 0.19)))
+            rem = max(400, total_w - vid_w)
+            wave_w = int(rem * 0.56)
+            fft_w = rem - wave_w
+            self.main_splitter.setSizes([wave_w, fft_w, vid_w])
+        else:
+            wave_w = int(total_w * 0.58)
+            fft_w = total_w - wave_w
+            self.main_splitter.setSizes([wave_w, fft_w, 0])
+
+    def _on_show_video_toggled(self, checked: bool) -> None:
+        has_vid = self._loaded_audio is not None and self._loaded_audio.has_video
+        visible = bool(checked and has_vid)
+        self.video_container.setVisible(visible)
+        self._apply_splitter_proportions(visible)
+
+    def _on_media_status_changed(self, status) -> None:
+        if not self._using_video_clock or self._loaded_audio is None:
+            return
+        if status == QMediaPlayer.MediaStatus.EndOfMedia and not self.chk_loop.isChecked():
+            self._update_player_time_ui(self._loaded_audio.n_frames)
+            self._sync_player_buttons()
+
+    def _on_media_error(self, _error, error_string: str) -> None:
+        if self._using_video_clock and error_string:
+            self.txt_left.setText(f"Erro no player de vídeo:\n{error_string}")
+            self._sync_player_buttons()
 
     def _apply_sample_rate(self, sr: int) -> None:
         self.sample_rate = max(8000, int(sr))
@@ -440,9 +642,9 @@ class MicOscilloscopeWindow(QMainWindow):
         self._update_zoom_label()
 
     def _sync_player_buttons(self) -> None:
-        if self.player is None:
+        if not self._has_media_open():
             return
-        playing = self.player.is_playing
+        playing = self._is_media_playing()
         self.btn_play_pause.setText("⏸ Pausar" if playing else "▶ Tocar")
         self.btn_pause.blockSignals(True)
         self.btn_pause.setChecked(not playing)
@@ -450,11 +652,13 @@ class MicOscilloscopeWindow(QMainWindow):
         self.btn_pause.blockSignals(False)
 
     def _update_player_time_ui(self, sample_idx: int) -> None:
-        if self.player is None:
+        if self._loaded_audio is None:
             return
-        n_frames = max(1, self.player.n_frames)
-        cur_sec = sample_idx / max(1, self.player.sample_rate)
-        self.lbl_time.setText(f"{format_timestamp(cur_sec)} / {format_timestamp(self.player.duration_sec)}")
+        n_frames = max(1, self._loaded_audio.n_frames)
+        cur_sec = sample_idx / max(1, self._loaded_audio.sample_rate)
+        self.lbl_time.setText(
+            f"{format_timestamp(cur_sec)} / {format_timestamp(self._loaded_audio.duration_sec)}"
+        )
         if not self._is_scrubbing:
             slider_val = int(round((min(sample_idx, n_frames) / n_frames) * self.sld_seek.maximum()))
             self.sld_seek.blockSignals(True)
@@ -462,19 +666,24 @@ class MicOscilloscopeWindow(QMainWindow):
             self.sld_seek.blockSignals(False)
 
     def _on_open_file_dialog(self) -> None:
-        exts = " ".join(f"*{ext}" for ext in SUPPORTED_AUDIO_EXTENSIONS)
+        media_exts = " ".join(f"*{ext}" for ext in SUPPORTED_MEDIA_EXTENSIONS)
+        audio_exts = " ".join(f"*{ext}" for ext in SUPPORTED_AUDIO_EXTENSIONS)
+        video_exts = " ".join(f"*{ext}" for ext in SUPPORTED_VIDEO_EXTENSIONS)
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Abrir Arquivo de Áudio",
+            "Abrir Arquivo de Áudio ou Vídeo",
             str(BASE_DIR),
-            f"Arquivos de Áudio ({exts});;WAV (*.wav);;MP3 (*.mp3);;Todos os Arquivos (*)",
+            f"Mídia - Áudio e Vídeo ({media_exts});;"
+            f"Áudio ({audio_exts});;"
+            f"Vídeo ({video_exts});;"
+            f"Todos os Arquivos (*)",
         )
         if not file_path:
             return
         try:
             self.open_audio_file(file_path, auto_play=True)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao Abrir Áudio", str(exc))
+            QMessageBox.critical(self, "Erro ao Abrir Mídia", str(exc))
 
     def open_audio_file(
         self,
@@ -482,48 +691,76 @@ class MicOscilloscopeWindow(QMainWindow):
         auto_play: bool = True,
         enable_audio_output: bool = True,
     ) -> None:
-        """Carrega um arquivo .wav/.mp3 e entra no modo Player com FFT instantânea."""
+        """Carrega um arquivo de áudio ou vídeo e entra no modo Player com FFT instantânea."""
         audio = load_audio_file(file_path, default_sample_rate=self._mic_sample_rate)
 
         self._stop_stream()
         self._close_player()
 
-        self.player = AudioFilePlayer(
-            audio=audio,
-            volume=self.sld_volume.value() / 100.0,
-            loop=self.chk_loop.isChecked(),
-            chunk_frames=DEFAULT_CHUNK_SIZE,
-            enable_audio_output=enable_audio_output,
+        self._loaded_audio = audio
+        self._using_video_clock = bool(
+            audio.has_video and _HAS_QT_MULTIMEDIA and self._media_player is not None and enable_audio_output
         )
+
+        if self._using_video_clock and self._media_player is not None and self._audio_output is not None:
+            self._audio_output.setVolume(self.sld_volume.value() / 100.0)
+            self._media_player.setLoops(
+                QMediaPlayer.Loops.Infinite if self.chk_loop.isChecked() else 1
+            )
+            self._media_player.setSource(QUrl.fromLocalFile(str(audio.path)))
+        else:
+            self.player = AudioFilePlayer(
+                audio=audio,
+                volume=self.sld_volume.value() / 100.0,
+                loop=self.chk_loop.isChecked(),
+                chunk_frames=DEFAULT_CHUNK_SIZE,
+                enable_audio_output=enable_audio_output,
+            )
+
         self._apply_sample_rate(audio.sample_rate)
         self._peak_hold_dbfs = None
         self._last_player_sample = -1
         self._is_scrubbing = False
 
         ch_txt = "Mono" if audio.channels == 1 else "Stereo"
+        kind_tag = "Vídeo · " if audio.has_video else ""
         name_txt = audio.path.name
-        if len(name_txt) > 30:
-            name_txt = name_txt[:27] + "..."
-        self.lbl_track_name.setText(f"{name_txt} ({audio.sample_rate / 1000.0:.1f} kHz · {ch_txt})")
+        if len(name_txt) > 28:
+            name_txt = name_txt[:25] + "..."
+        self.lbl_track_name.setText(
+            f"{name_txt} ({kind_tag}{audio.sample_rate / 1000.0:.1f} kHz · {ch_txt})"
+        )
         self.lbl_track_name.setToolTip(str(audio.path))
         self.player_bar.setVisible(True)
-        self.setWindowTitle(f"Song Analyzer — Player FFT: {audio.path.name}")
+
+        self.chk_show_video.setVisible(audio.has_video)
+        if audio.has_video:
+            self.chk_show_video.blockSignals(True)
+            self.chk_show_video.setChecked(True)
+            self.chk_show_video.blockSignals(False)
+        show_vid = bool(audio.has_video and self.chk_show_video.isChecked())
+        self.video_container.setVisible(show_vid)
+        self._apply_splitter_proportions(show_vid)
+
+        mode_title = "Player Vídeo + FFT" if audio.has_video else "Player FFT"
+        self.setWindowTitle(f"Song Analyzer — {mode_title}: {audio.path.name}")
 
         # Mostra imediatamente o espectro instantâneo do início da faixa
-        init_win, pos = self.player.get_window(self.fft_size)
-        self._last_player_sample = pos
-        self._update_player_time_ui(pos)
+        init_win = audio.get_mono_window(0, self.fft_size)
+        self._last_player_sample = 0
+        self._update_player_time_ui(0)
         self.process_frame(init_win)
 
         if auto_play:
-            self.player.play()
-            if not self._timer.isActive():
-                self._timer.start()
+            self._media_play()
         self._sync_player_buttons()
 
     def _exit_file_mode(self, restart_mic: bool = True) -> None:
         self._close_player()
         self.player_bar.setVisible(False)
+        self.chk_show_video.setVisible(False)
+        self.video_container.setVisible(False)
+        self._apply_splitter_proportions(False)
         self._apply_sample_rate(self._mic_sample_rate)
         self.setWindowTitle("Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone)")
         self._peak_hold_dbfs = None
@@ -540,82 +777,91 @@ class MicOscilloscopeWindow(QMainWindow):
                 self._timer.start()
 
     def _on_play_pause_clicked(self) -> None:
-        if self.player is None:
+        if not self._has_media_open():
             return
-        if self.player.is_playing:
-            self.player.pause()
+        if self._is_media_playing():
+            self._media_pause()
         else:
-            if self.player.finished or self.player.position_sample >= self.player.n_frames:
-                self.player.seek_sample(0)
-            self.player.play()
-            if not self._timer.isActive():
-                self._timer.start()
+            self._media_play()
         self._sync_player_buttons()
 
     def _on_stop_file_clicked(self) -> None:
-        if self.player is None:
+        if self._loaded_audio is None:
             return
-        self.player.stop()
+        self._media_stop()
         self._sync_player_buttons()
         self._update_player_time_ui(0)
-        win = self.player.get_window_at(0, self.fft_size)
+        win = self._loaded_audio.get_mono_window(0, self.fft_size)
         self._last_player_sample = 0
         self.process_frame(win)
 
     def _slider_to_sample(self, slider_val: int) -> int:
-        if self.player is None or self.player.n_frames <= 1:
+        if self._loaded_audio is None or self._loaded_audio.n_frames <= 1:
             return 0
         frac = slider_val / max(1, self.sld_seek.maximum())
-        return int(round(frac * (self.player.n_frames - 1)))
+        return int(round(frac * (self._loaded_audio.n_frames - 1)))
 
     def _on_seek_pressed(self) -> None:
         self._is_scrubbing = True
 
     def _on_seek_moved(self, slider_val: int) -> None:
-        if self.player is None:
+        if self._loaded_audio is None:
             return
         target = self._slider_to_sample(slider_val)
-        cur_sec = target / max(1, self.player.sample_rate)
-        self.lbl_time.setText(f"{format_timestamp(cur_sec)} / {format_timestamp(self.player.duration_sec)}")
-        win = self.player.get_window_at(target, self.fft_size)
+        cur_sec = target / max(1, self._loaded_audio.sample_rate)
+        self.lbl_time.setText(
+            f"{format_timestamp(cur_sec)} / {format_timestamp(self._loaded_audio.duration_sec)}"
+        )
+        # Atualiza o frame do miniplayer de vídeo com leve throttle durante o arraste
+        if self._using_video_clock and self._media_player is not None:
+            now = time.monotonic()
+            if (now - self._last_video_scrub_time) >= 0.06:
+                self._last_video_scrub_time = now
+                self._media_seek_sample(target)
+        win = self._loaded_audio.get_mono_window(target, self.fft_size)
         self._last_player_sample = target
         self.process_frame(win)
 
     def _on_seek_released(self) -> None:
         self._is_scrubbing = False
-        if self.player is None:
+        if self._loaded_audio is None:
             return
         target = self._slider_to_sample(self.sld_seek.value())
-        self.player.seek_sample(target)
+        self._media_seek_sample(target)
         self._update_player_time_ui(target)
-        win = self.player.get_window_at(target, self.fft_size)
+        win = self._loaded_audio.get_mono_window(target, self.fft_size)
         self._last_player_sample = target
         self.process_frame(win)
 
     def _on_seek_value_changed(self, slider_val: int) -> None:
         # Permite clique direto na trilha do slider ou setas do teclado
-        if self.player is None or self._is_scrubbing:
+        if self._loaded_audio is None or self._is_scrubbing:
             return
         target = self._slider_to_sample(slider_val)
-        self.player.seek_sample(target)
+        self._media_seek_sample(target)
         self._update_player_time_ui(target)
-        win = self.player.get_window_at(target, self.fft_size)
+        win = self._loaded_audio.get_mono_window(target, self.fft_size)
         self._last_player_sample = target
         self.process_frame(win)
 
     def _on_volume_changed(self, value: int) -> None:
         self.lbl_vol.setText(f"{value}%")
+        vol = value / 100.0
         if self.player is not None:
-            self.player.volume = value / 100.0
+            self.player.volume = vol
+        if self._audio_output is not None:
+            self._audio_output.setVolume(vol)
 
     def _on_loop_toggled(self, checked: bool) -> None:
         if self.player is not None:
             self.player.loop = checked
+        if self._media_player is not None and _HAS_QT_MULTIMEDIA:
+            self._media_player.setLoops(QMediaPlayer.Loops.Infinite if checked else 1)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
-                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS:
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in SUPPORTED_MEDIA_EXTENSIONS:
                     event.acceptProposedAction()
                     return
         event.ignore()
@@ -624,11 +870,11 @@ class MicOscilloscopeWindow(QMainWindow):
         for url in event.mimeData().urls():
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
-                if p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS:
+                if p.suffix.lower() in SUPPORTED_MEDIA_EXTENSIONS:
                     try:
                         self.open_audio_file(p, auto_play=True)
                     except Exception as exc:
-                        QMessageBox.critical(self, "Erro ao Abrir Áudio", str(exc))
+                        QMessageBox.critical(self, "Erro ao Abrir Mídia", str(exc))
                     return
 
     def _start_selected_source(self) -> None:
@@ -656,11 +902,11 @@ class MicOscilloscopeWindow(QMainWindow):
     def _on_refresh_sources(self) -> None:
         was_paused = self.btn_pause.isChecked()
         self._populate_sources()
-        if self.player is None and not was_paused:
+        if not self._has_media_open() and not was_paused:
             self._start_selected_source()
 
     def _on_source_changed(self, _index: int) -> None:
-        if self.player is not None:
+        if self._has_media_open():
             self._exit_file_mode(restart_mic=True)
             return
         if not self.btn_pause.isChecked():
@@ -680,8 +926,9 @@ class MicOscilloscopeWindow(QMainWindow):
         self.sld_win.blockSignals(False)
         self._update_zoom_label()
 
-        if self.player is not None:
-            samples, pos = self.player.get_window(self.fft_size)
+        if self._loaded_audio is not None:
+            pos = self._current_media_sample()
+            samples = self._loaded_audio.get_mono_window(pos, self.fft_size)
             self._last_player_sample = pos
             self.process_frame(samples)
             return
@@ -699,15 +946,11 @@ class MicOscilloscopeWindow(QMainWindow):
         self._redraw_current_frame()
 
     def _on_pause_toggled(self, paused: bool) -> None:
-        if self.player is not None:
+        if self._has_media_open():
             if paused:
-                self.player.pause()
+                self._media_pause()
             else:
-                if self.player.finished or self.player.position_sample >= self.player.n_frames:
-                    self.player.seek_sample(0)
-                self.player.play()
-                if not self._timer.isActive():
-                    self._timer.start()
+                self._media_play()
             self._sync_player_buttons()
             return
 
@@ -727,23 +970,24 @@ class MicOscilloscopeWindow(QMainWindow):
         self.lbl_win_val.setText(f"{win_ms:.1f} ms")
 
     def _on_tick(self) -> None:
-        if self.player is not None:
-            if self.player.last_error:
+        if self._loaded_audio is not None:
+            if self.player is not None and self.player.last_error:
                 self.txt_left.setText(f"Erro na reprodução do arquivo:\n{self.player.last_error}")
                 self._sync_player_buttons()
                 return
 
-            if not self.player.is_playing:
-                if self.player.finished:
-                    self._update_player_time_ui(self.player.n_frames)
+            if not self._is_media_playing():
+                if self.player is not None and self.player.finished:
+                    self._update_player_time_ui(self._loaded_audio.n_frames)
                     self._sync_player_buttons()
                 return
 
             if not self._is_scrubbing:
-                samples, pos = self.player.get_window(self.fft_size)
+                pos = self._current_media_sample()
                 self._update_player_time_ui(pos)
                 if pos != self._last_player_sample:
                     self._last_player_sample = pos
+                    samples = self._loaded_audio.get_mono_window(pos, self.fft_size)
                     self.process_frame(samples)
             return
 
@@ -891,11 +1135,11 @@ class MicOscilloscopeWindow(QMainWindow):
         )
 
         clip_txt = "ALERTA: CLIPPING!" if metrics.is_clipping else "OK (sem clipping)"
-        if self.player is not None:
-            pos_str = format_timestamp(self.player.position_sec)
-            dur_str = format_timestamp(self.player.duration_sec)
-            src_label = f"{self.player.audio.path.name} ({pos_str}/{dur_str})"
-            active_prefix = "ARQUIVO ATIVO    "
+        if self._loaded_audio is not None:
+            pos_str = format_timestamp(self._current_media_sec())
+            dur_str = format_timestamp(self._loaded_audio.duration_sec)
+            src_label = f"{self._loaded_audio.path.name} ({pos_str}/{dur_str})"
+            active_prefix = "VÍDEO ATIVO      " if self._loaded_audio.has_video else "ARQUIVO ATIVO    "
         else:
             src_label = self.stream.source.label if self.stream is not None else self.cmb_source.currentText()
             active_prefix = "ENTRADA ATIVA    "
@@ -919,8 +1163,9 @@ class MicOscilloscopeWindow(QMainWindow):
         if self._samples is None or self._samples.size == 0:
             return
 
-        if self.player is not None:
-            src_label = f"Arquivo: {self.player.audio.path.name} @ {format_timestamp(self.player.position_sec)}"
+        if self._loaded_audio is not None:
+            kind = "Vídeo" if self._loaded_audio.has_video else "Arquivo"
+            src_label = f"{kind}: {self._loaded_audio.path.name} @ {format_timestamp(self._current_media_sec())}"
         else:
             src_label = self.stream.source.label if self.stream is not None else self.cmb_source.currentText()
         saved = save_audio_capture(
@@ -959,13 +1204,13 @@ class MicOscilloscopeWindow(QMainWindow):
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone ou Arquivo de Áudio)."
+        description="Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone, Áudio ou Vídeo)."
     )
     parser.add_argument(
-        "audio_file",
+        "media_file",
         nargs="?",
         default=None,
-        help="Opcional: caminho para um arquivo .wav/.mp3 para abrir diretamente no modo player.",
+        help="Opcional: caminho para um arquivo de áudio (.wav/.mp3/.flac/...) ou vídeo (.mp4/.mkv/.webm/...).",
     )
     args, qt_args = parser.parse_known_args()
 
@@ -976,12 +1221,12 @@ def main() -> None:
     sig_timer.start(200)
     sig_timer.timeout.connect(lambda: None)
 
-    window = MicOscilloscopeWindow(auto_start_audio=(args.audio_file is None))
-    if args.audio_file:
+    window = MicOscilloscopeWindow(auto_start_audio=(args.media_file is None))
+    if args.media_file:
         try:
-            window.open_audio_file(args.audio_file, auto_play=True)
+            window.open_audio_file(args.media_file, auto_play=True)
         except Exception as exc:
-            QMessageBox.critical(window, "Erro ao Abrir Áudio", str(exc))
+            QMessageBox.critical(window, "Erro ao Abrir Mídia", str(exc))
             window._start_selected_source()
             window._timer.start()
 

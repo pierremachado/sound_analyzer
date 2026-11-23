@@ -23,7 +23,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from mic_capture import save_audio_capture
-from src.audio import AudioFilePlayer, load_audio_file
+from src.audio import (
+    SUPPORTED_AUDIO_EXTENSIONS,
+    SUPPORTED_VIDEO_EXTENSIONS,
+    AudioFilePlayer,
+    load_audio_file,
+)
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
 from src.spectral import compute_oscilloscope_spectrum, estimate_harmonic_pitch
 from src.triggering import detect_signal_trigger, estimate_signal_period
@@ -296,6 +301,77 @@ def test_audio_file_player_wav_mp3_and_gui() -> None:
         win._exit_file_mode(restart_mic=False)
         assert win.player is None
         assert win.player_bar.isHidden()
+        assert win.video_container.isHidden()
+
+        # 4. Carregamento de formatos extras de áudio (.flac, .ogg) e vídeo (.mp4 + miniplayer)
+        for ext in (".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".aiff", ".wma"):
+            assert ext in SUPPORTED_AUDIO_EXTENSIONS
+        for ext in (".mp4", ".mkv", ".webm", ".mov", ".avi"):
+            assert ext in SUPPORTED_VIDEO_EXTENSIONS
+
+        if shutil.which("ffmpeg") is not None:
+            flac_path = Path(tmp) / "tone.flac"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-i", str(wav_path), str(flac_path)],
+                check=True,
+            )
+            loaded_flac = load_audio_file(flac_path)
+            assert not loaded_flac.has_video
+            assert loaded_flac.sample_rate == fs
+
+            mp4_path = Path(tmp) / "clip.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=navy:s=160x90:d=1.0:r=25",
+                    "-i",
+                    str(wav_path),
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    str(mp4_path),
+                ],
+                check=True,
+            )
+            loaded_vid = load_audio_file(mp4_path)
+            assert loaded_vid.has_video is True
+            assert loaded_vid.duration_sec > 0.85
+
+            win.open_audio_file(mp4_path, auto_play=False, enable_audio_output=False)
+            assert not win.video_container.isHidden()
+            assert not win.chk_show_video.isHidden()
+
+            # Gráficos devem ocupar a maior parte da largura (>70%) em relação ao miniplayer
+            sizes = win.main_splitter.sizes()
+            assert len(sizes) == 3 and sum(sizes) > 0
+            assert (sizes[0] + sizes[1]) > sizes[2] * 2.5, f"Proporção inesperada do splitter: {sizes}"
+
+            # Seek na primeira metade do vídeo (220 Hz = A3)
+            win.sld_seek.setValue(2500)
+            assert win._pitch is not None and win._pitch.valid
+            assert frequency_to_musical_note(win._pitch.fundamental_hz).note_name == "A3"
+
+            # Alternar visibilidade do miniplayer
+            win.chk_show_video.setChecked(False)
+            assert win.video_container.isHidden()
+            win.chk_show_video.setChecked(True)
+            assert not win.video_container.isHidden()
+
+            pm_vid = win.grab()
+            assert pm_vid.width() > 0 and pm_vid.height() > 0
+
+            win._exit_file_mode(restart_mic=False)
+            assert win.video_container.isHidden()
+            assert win.chk_show_video.isHidden()
+
         win.close()
         app.processEvents()
 

@@ -25,7 +25,47 @@ import numpy as np
 from .stream import _has_pulse_daemon
 
 
-SUPPORTED_AUDIO_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus")
+SUPPORTED_AUDIO_EXTENSIONS = (
+    ".wav",
+    ".mp3",
+    ".flac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".m4a",
+    ".aac",
+    ".wma",
+    ".aiff",
+    ".aif",
+    ".aifc",
+    ".alac",
+    ".caf",
+    ".amr",
+    ".wv",
+    ".ape",
+    ".ac3",
+    ".mka",
+    ".weba",
+)
+
+SUPPORTED_VIDEO_EXTENSIONS = (
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".mov",
+    ".avi",
+    ".m4v",
+    ".wmv",
+    ".flv",
+    ".mpg",
+    ".mpeg",
+    ".ts",
+    ".m2ts",
+    ".3gp",
+    ".ogv",
+)
+
+SUPPORTED_MEDIA_EXTENSIONS = SUPPORTED_AUDIO_EXTENSIONS + SUPPORTED_VIDEO_EXTENSIONS
 
 
 @dataclass
@@ -34,6 +74,7 @@ class LoadedAudio:
     sample_rate: int
     channels: int
     pcm: np.ndarray  # float32 com shape (n_frames, channels) em [-1.0, 1.0]
+    has_video: bool = False
 
     @property
     def n_frames(self) -> int:
@@ -42,6 +83,64 @@ class LoadedAudio:
     @property
     def duration_sec(self) -> float:
         return (self.n_frames / self.sample_rate) if self.sample_rate > 0 else 0.0
+
+    def get_mono_window(self, center_sample: int, n_samples: int) -> np.ndarray:
+        """Retorna janela instantânea mono (float64) centrada em `center_sample`."""
+        n = max(1, int(n_samples))
+        if self.n_frames <= 0:
+            return np.zeros(n, dtype=np.float64)
+
+        start = int(center_sample) - (n // 2)
+        end = start + n
+
+        src_start = max(0, start)
+        src_end = min(self.n_frames, end)
+        out = np.zeros(n, dtype=np.float64)
+        if src_end > src_start:
+            dst_start = src_start - start
+            dst_end = dst_start + (src_end - src_start)
+            seg = self.pcm[src_start:src_end]
+            if seg.shape[1] == 1:
+                out[dst_start:dst_end] = seg[:, 0].astype(np.float64)
+            else:
+                out[dst_start:dst_end] = np.mean(seg, axis=1, dtype=np.float64)
+        return out
+
+
+def _probe_has_video(path: Path) -> bool:
+    """Detecta se o arquivo possui trilha de vídeo real (ignora capas attached_pic)."""
+    if shutil.which("ffprobe") is None:
+        return path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v",
+                "-show_entries",
+                "stream=codec_type:stream_disposition=attached_pic",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            for raw_line in res.stdout.splitlines():
+                parts = [p.strip().lower() for p in raw_line.split(",") if p.strip()]
+                if parts and parts[0] == "video":
+                    is_attached_pic = len(parts) >= 2 and parts[1] == "1"
+                    if not is_attached_pic:
+                        return True
+            return False
+    except Exception:
+        pass
+    return path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
 
 
 def _probe_audio_info(path: Path, default_sr: int = 44100) -> tuple[int, int]:
@@ -139,6 +238,8 @@ def _load_via_ffmpeg(path: Path, default_sample_rate: int = 44100) -> LoadedAudi
     res = subprocess.run(cmd, capture_output=True, check=False)
     if res.returncode != 0:
         err_msg = res.stderr.decode("utf-8", errors="replace").strip()
+        if "does not contain any stream" in err_msg.lower() or "output file does not contain" in err_msg.lower():
+            raise RuntimeError(f"O arquivo '{path.name}' não possui faixa de áudio para análise.")
         raise RuntimeError(f"Erro ao decodificar '{path.name}' com ffmpeg: {err_msg or res.returncode}")
 
     raw = res.stdout
@@ -149,12 +250,14 @@ def _load_via_ffmpeg(path: Path, default_sample_rate: int = 44100) -> LoadedAudi
 
     pcm = np.frombuffer(raw[:usable], dtype="<f4").reshape(-1, channels).copy()
     np.nan_to_num(pcm, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+    has_video = _probe_has_video(path)
 
     return LoadedAudio(
         path=path,
         sample_rate=sr,
         channels=channels,
         pcm=np.ascontiguousarray(pcm, dtype=np.float32),
+        has_video=has_video,
     )
 
 
@@ -366,26 +469,7 @@ class AudioFilePlayer:
 
     def get_window_at(self, center_sample: int, n_samples: int) -> np.ndarray:
         """Retorna janela instantânea mono (float64) centrada em `center_sample`."""
-        n = max(1, int(n_samples))
-        if self.n_frames <= 0:
-            return np.zeros(n, dtype=np.float64)
-
-        start = int(center_sample) - (n // 2)
-        end = start + n
-
-        # Extração com padding de zeros nas extremidades da faixa
-        src_start = max(0, start)
-        src_end = min(self.n_frames, end)
-        out = np.zeros(n, dtype=np.float64)
-        if src_end > src_start:
-            dst_start = src_start - start
-            dst_end = dst_start + (src_end - src_start)
-            seg = self.audio.pcm[src_start:src_end]
-            if seg.shape[1] == 1:
-                out[dst_start:dst_end] = seg[:, 0].astype(np.float64)
-            else:
-                out[dst_start:dst_end] = np.mean(seg, axis=1, dtype=np.float64)
-        return out
+        return self.audio.get_mono_window(center_sample, n_samples)
 
     def get_window(self, n_samples: int) -> tuple[np.ndarray, int]:
         """Retorna (janela_instantanea_mono, posicao_atual_em_amostras)."""
