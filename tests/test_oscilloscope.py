@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 from mic_capture import save_audio_capture
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
-from src.spectral import compute_oscilloscope_spectrum
+from src.spectral import compute_oscilloscope_spectrum, estimate_harmonic_pitch
 from src.triggering import detect_signal_trigger, estimate_signal_period
 
 
@@ -119,6 +119,56 @@ def test_audio_metrics_and_musical_notes() -> None:
     assert not frequency_to_musical_note(5.0).valid
 
 
+def test_harmonic_pitch_low_notes_and_edge_cases() -> None:
+    """Nota musical por harmônicas deve acertar notas graves com harmônicos dominantes."""
+    fs = 44100.0
+    n = 4096
+    t = np.arange(n, dtype=np.float64) / fs
+
+    # 1. Voz grave (E2 = 82.41 Hz) com fundamental fraca e 3º/4º harmônicos dominantes
+    f0_e2 = 82.4069
+    low_voice = (
+        0.06 * np.sin(2.0 * np.pi * f0_e2 * t)
+        + 0.35 * np.sin(2.0 * np.pi * 2.0 * f0_e2 * t + 0.3)
+        + 0.75 * np.sin(2.0 * np.pi * 3.0 * f0_e2 * t + 0.9)
+        + 0.90 * np.sin(2.0 * np.pi * 4.0 * f0_e2 * t + 1.4)
+        + 0.40 * np.sin(2.0 * np.pi * 5.0 * f0_e2 * t)
+    )
+    spec = compute_oscilloscope_spectrum(low_voice, fs)
+    # Confirma que o pico FFT puro cairia no 4º harmônico (~329.6 Hz = E4), 2 oitavas acima
+    assert spec.peak_frequency > 300.0
+
+    pitch_low = estimate_harmonic_pitch(low_voice, fs)
+    assert pitch_low.valid
+    assert abs(pitch_low.fundamental_hz - f0_e2) < 0.5, f"Esperado ~82.41 Hz, obtido {pitch_low.fundamental_hz}"
+    assert frequency_to_musical_note(pitch_low.fundamental_hz).note_name == "E2"
+    assert pitch_low.harmonic_count >= 4
+
+    # 2. Fundamental completamente ausente (A2 = 110 Hz, apenas 2f0, 3f0, 4f0, 5f0)
+    missing_f0 = (
+        0.55 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.95 * np.sin(2.0 * np.pi * 330.0 * t + 0.5)
+        + 0.65 * np.sin(2.0 * np.pi * 440.0 * t + 1.1)
+        + 0.30 * np.sin(2.0 * np.pi * 550.0 * t + 2.0)
+    )
+    pitch_missing = estimate_harmonic_pitch(missing_f0, fs)
+    assert pitch_missing.valid
+    assert abs(pitch_missing.fundamental_hz - 110.0) < 0.5, f"Obtido {pitch_missing.fundamental_hz}"
+    assert frequency_to_musical_note(pitch_missing.fundamental_hz).note_name == "A2"
+
+    # 3. Senoide pura (440 Hz = A4) não deve cair para sub-oitava (220 Hz)
+    pure_a4 = 0.7 * np.sin(2.0 * np.pi * 440.0 * t)
+    pitch_sine = estimate_harmonic_pitch(pure_a4, fs)
+    assert pitch_sine.valid
+    assert abs(pitch_sine.fundamental_hz - 440.0) < 0.3
+    assert frequency_to_musical_note(pitch_sine.fundamental_hz).note_name == "A4"
+
+    # 4. Silêncio e ruído branco puro devem ser rejeitados
+    assert not estimate_harmonic_pitch(np.zeros(n), fs).valid
+    rng = np.random.default_rng(123)
+    assert not estimate_harmonic_pitch(0.2 * rng.normal(size=n), fs).valid
+
+
 def test_save_capture_and_gui_offscreen() -> None:
     fs = 44100.0
     t = np.arange(4096, dtype=np.float64) / fs
@@ -155,6 +205,7 @@ def main() -> None:
     test_period_complex_harmonic_tone()
     test_spectrum_scaling_and_parabolic_peak()
     test_audio_metrics_and_musical_notes()
+    test_harmonic_pitch_low_notes_and_edge_cases()
     test_save_capture_and_gui_offscreen()
     print("Todos os testes do Song Analyzer passaram com sucesso!")
 

@@ -23,7 +23,7 @@ import numpy as np
 
 from src.audio import AudioInputStream, AudioSource, list_audio_inputs
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
-from src.spectral import compute_oscilloscope_spectrum
+from src.spectral import compute_oscilloscope_spectrum, estimate_harmonic_pitch
 from src.triggering import detect_signal_trigger, estimate_signal_period
 
 
@@ -53,8 +53,9 @@ def save_audio_capture(
     trig = detect_signal_trigger(arr)
     per = estimate_signal_period(arr, fs, trig)
     spec = compute_oscilloscope_spectrum(arr, fs)
+    pitch = estimate_harmonic_pitch(arr, fs)
     metrics = compute_audio_metrics(arr, fs)
-    note = frequency_to_musical_note(spec.peak_frequency)
+    note = frequency_to_musical_note(pitch.fundamental_hz)
 
     saved: dict[str, Path] = {}
 
@@ -74,6 +75,8 @@ def save_audio_capture(
         "sample_amount": np.int64(arr.size),
         "peak_frequency": np.float64(spec.peak_frequency),
         "peak_dbfs": np.float64(spec.peak_dbfs),
+        "harmonic_fundamental_hz": np.float64(pitch.fundamental_hz),
+        "harmonic_count": np.int64(pitch.harmonic_count),
         "fundamental_frequency": np.float64(per.freq_hz),
         "period_samples": np.float64(per.period_samples),
         "period_sec": np.float64(per.period_sec),
@@ -132,14 +135,21 @@ def capture_audio_block(
     trig = detect_signal_trigger(samples)
     per = estimate_signal_period(samples, sampling_frequency, trig)
     spec = compute_oscilloscope_spectrum(samples, sampling_frequency)
+    pitch = estimate_harmonic_pitch(samples, sampling_frequency)
     metrics = compute_audio_metrics(samples, sampling_frequency)
-    note = frequency_to_musical_note(spec.peak_frequency)
+    note = frequency_to_musical_note(pitch.fundamental_hz)
 
-    peak_txt = f"{spec.peak_frequency:.2f} Hz [{note.formatted}]" if np.isfinite(spec.peak_frequency) else "sem componente AC"
+    note_txt = (
+        f"{note.formatted} (f0 = {pitch.fundamental_hz:.2f} Hz, {pitch.harmonic_count} harm.)"
+        if pitch.valid and note.valid
+        else "sem nota tonal"
+    )
+    peak_txt = f"{spec.peak_frequency:.2f} Hz ({spec.peak_dbfs:+.1f} dBFS)" if np.isfinite(spec.peak_frequency) else "sem componente AC"
     fund_txt = f"{per.freq_hz:.2f} Hz (T = {per.period_sec * 1e3:.2f} ms)" if per.is_periodic else "aperiódico / silêncio"
 
-    print(f"Leitura concluída! Pico FFT: {peak_txt}")
-    print(f"  Fundamental : {fund_txt}")
+    print(f"Leitura concluída! Nota (harmônicos): {note_txt}")
+    print(f"  Pico FFT    : {peak_txt}")
+    print(f"  ACF         : {fund_txt}")
     print(f"  Nível       : RMS = {metrics.rms_dbfs:.1f} dBFS | Pico = {metrics.peak_dbfs:.1f} dBFS | Crest = {metrics.crest_factor_db:.1f} dB")
 
     saved: dict[str, Path] = {}

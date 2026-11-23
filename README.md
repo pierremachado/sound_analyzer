@@ -13,8 +13,8 @@ Projeto portado e adaptado de `pbl2-pds/tools/octave/uart_oscilloscope.m` e suas
   - Modos de visualização: `0–2 kHz`, `0–5 kHz`, `0–10 kHz`, `0–Nyquist` e **Escala Logarítmica (`20 Hz – 20 kHz`)**.
   - **Peak Hold** (envelope de picos) com botão de reset.
 - **Telemetria de Áudio**:
-  - Pico FFT + **Nota Musical** mais próxima e desvio em *cents* (`A4 = 440 Hz`).
-  - Frequência fundamental e período via **autocorrelação normalizada por FFT** (evita erro de oitava em sinais com harmônicos).
+  - **Nota Musical via Harmônicas** (`estimate_harmonic_pitch`) com desvio em *cents* (`A4 = 440 Hz`) e marcação visual dos harmônicos no espectro — identifica corretamente notas graves mesmo quando o pico FFT dominante cai no 2º, 3º ou 4º harmônico (ou quando a fundamental está atenuada).
+  - Pico FFT + frequência fundamental e período via **autocorrelação normalizada por FFT**.
   - Nível **RMS (dBFS)**, **Pico (dBFS)**, **Crest Factor (dB)**, **DC Offset**, **ZCR (Hz)** e **Centróide Espectral (Hz)**.
 - **Fontes de Áudio**:
   - **PipeWire / PulseAudio (`parec`)** em thread dedicada com *ring buffer* contínuo (permite escolher **Microfone Padrão**, **Monitor do Sistema / Áudio do PC** ou dispositivos individuais).

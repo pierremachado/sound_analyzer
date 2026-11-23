@@ -38,7 +38,12 @@ from PySide6.QtWidgets import (
 from mic_capture import save_audio_capture
 from src.audio import AudioInputStream, AudioSource, list_audio_inputs
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
-from src.spectral import SpectrumResult, compute_oscilloscope_spectrum
+from src.spectral import (
+    HarmonicPitchResult,
+    SpectrumResult,
+    compute_oscilloscope_spectrum,
+    estimate_harmonic_pitch,
+)
 from src.triggering import PeriodResult, TriggerResult, detect_signal_trigger, estimate_signal_period
 from src.ui import SpectrumPlotWidget, WaveformPlotWidget
 
@@ -133,6 +138,7 @@ class MicOscilloscopeWindow(QMainWindow):
         self._trig: Optional[TriggerResult] = None
         self._per: Optional[PeriodResult] = None
         self._spec: Optional[SpectrumResult] = None
+        self._pitch: Optional[HarmonicPitchResult] = None
         self._peak_hold_dbfs: Optional[np.ndarray] = None
         self._status_flash_text = ""
 
@@ -402,11 +408,12 @@ class MicOscilloscopeWindow(QMainWindow):
         self.process_frame(samples)
 
     def process_frame(self, samples: np.ndarray) -> None:
-        """Executa trigger, período, FFT e métricas sobre um bloco de amostras e atualiza a UI."""
+        """Executa trigger, período, FFT, pitch harmônico e métricas sobre um bloco e atualiza a UI."""
         self._samples = np.asarray(samples, dtype=np.float64).ravel()
         self._trig = detect_signal_trigger(self._samples)
         self._per = estimate_signal_period(self._samples, self.sample_rate, self._trig)
         self._spec = compute_oscilloscope_spectrum(self._samples, self.sample_rate)
+        self._pitch = estimate_harmonic_pitch(self._samples, self.sample_rate)
 
         if self.chk_peak_hold.isChecked():
             if self._peak_hold_dbfs is None or self._peak_hold_dbfs.size != self._spec.mag_dbfs.size:
@@ -449,13 +456,23 @@ class MicOscilloscopeWindow(QMainWindow):
         _, f_min, f_max_mode, is_log = FFT_VIEW_MODES[mode_idx]
         f_max = min(f_max_mode, self.sample_rate / 2.0)
 
-        note = frequency_to_musical_note(self._spec.peak_frequency)
         peak_label = ""
         if math.isfinite(self._spec.peak_frequency) and self._spec.peak_dbfs > -95.0:
+            peak_label = f"Pico: {self._spec.peak_frequency:.1f} Hz"
+
+        fundamental_freq = float("nan")
+        note_label = ""
+        harmonic_freqs = None
+        harmonic_dbfs = None
+        if self._pitch is not None and self._pitch.valid:
+            fundamental_freq = self._pitch.fundamental_hz
+            note = frequency_to_musical_note(fundamental_freq)
+            harmonic_freqs = self._pitch.harmonic_freqs
+            harmonic_dbfs = self._pitch.harmonic_dbfs
             if note.valid:
-                peak_label = f"{self._spec.peak_frequency:.1f} Hz · {note.note_name}"
+                note_label = f"{note.note_name} ({note.cents:+d}c) · {fundamental_freq:.1f} Hz"
             else:
-                peak_label = f"{self._spec.peak_frequency:.1f} Hz"
+                note_label = f"f0: {fundamental_freq:.1f} Hz"
 
         self.fft_plot.set_data(
             freqs=self._spec.freq_axis,
@@ -467,6 +484,10 @@ class MicOscilloscopeWindow(QMainWindow):
             peak_dbfs=self._spec.peak_dbfs,
             peak_label=peak_label,
             peak_hold_dbfs=self._peak_hold_dbfs if self.chk_peak_hold.isChecked() else None,
+            fundamental_freq=fundamental_freq,
+            note_label=note_label,
+            harmonic_freqs=harmonic_freqs,
+            harmonic_dbfs=harmonic_dbfs,
         )
 
     def _update_telemetry(self) -> None:
@@ -474,23 +495,30 @@ class MicOscilloscopeWindow(QMainWindow):
             return
 
         metrics = compute_audio_metrics(self._samples, self.sample_rate)
-        note = frequency_to_musical_note(self._spec.peak_frequency)
         df_hz = self.sample_rate / max(1, self._samples.size)
 
-        if math.isfinite(self._spec.peak_frequency) and self._spec.peak_dbfs > -95.0:
-            peak_line = f"{self._spec.peak_frequency:7.2f} Hz  [{note.formatted}] ({self._spec.peak_dbfs:+.1f} dBFS)"
-        else:
-            peak_line = "sem componente AC / silêncio"
-
-        if self._per.is_periodic:
-            fund_note = frequency_to_musical_note(self._per.freq_hz)
-            fund_tag = f" [{fund_note.note_name}]" if fund_note.valid else ""
-            fund_line = (
-                f"{self._per.freq_hz:7.2f} Hz{fund_tag} "
-                f"(T = {self._per.period_sec * 1e3:.2f} ms | {self._per.period_samples:.1f} am/ciclo)"
+        if self._pitch is not None and self._pitch.valid:
+            note = frequency_to_musical_note(self._pitch.fundamental_hz)
+            harm_tag = (
+                f"{self._pitch.harmonic_count} harm."
+                if self._pitch.harmonic_count > 1
+                else "1 pico"
+            )
+            note_line = (
+                f"{note.formatted:17s} | f0 = {self._pitch.fundamental_hz:7.2f} Hz ({harm_tag})"
             )
         else:
-            fund_line = "aperiódico / silêncio"
+            note_line = "sem nota tonal / silêncio"
+
+        if math.isfinite(self._spec.peak_frequency) and self._spec.peak_dbfs > -95.0:
+            peak_txt = f"{self._spec.peak_frequency:7.2f} Hz ({self._spec.peak_dbfs:+.1f} dBFS)"
+        else:
+            peak_txt = "silêncio"
+
+        if self._per.is_periodic:
+            acf_txt = f"{self._per.freq_hz:6.1f} Hz (T={self._per.period_sec * 1e3:.2f} ms)"
+        else:
+            acf_txt = "aperiódico"
 
         centroid_txt = (
             f"{self._spec.spectral_centroid_hz:.1f} Hz"
@@ -499,8 +527,8 @@ class MicOscilloscopeWindow(QMainWindow):
         )
 
         self.txt_left.setText(
-            f"PICO FFT / NOTA  : {peak_line}\n"
-            f"FUNDAMENTAL (ACF): {fund_line}\n"
+            f"NOTA (HARMÔNICOS): {note_line}\n"
+            f"PICO FFT / ACF   : {peak_txt} | ACF: {acf_txt}\n"
             f"TAXA / RESOLUÇÃO : fs = {self.sample_rate} Hz | N = {self._samples.size} (df = {df_hz:.2f} Hz)\n"
             f"TRIGGER / TIMBRE : {self._trig.trig_str} | Centróide: {centroid_txt}"
         )

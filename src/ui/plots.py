@@ -276,6 +276,10 @@ class SpectrumPlotWidget(QWidget):
         self._peak_freq = float("nan")
         self._peak_dbfs = float("nan")
         self._peak_label = ""
+        self._fundamental_freq = float("nan")
+        self._note_label = ""
+        self._harmonic_freqs: Optional[np.ndarray] = None
+        self._harmonic_dbfs: Optional[np.ndarray] = None
         self._f_min = 0.0
         self._f_max = 5000.0
         self._log_scale = False
@@ -293,6 +297,10 @@ class SpectrumPlotWidget(QWidget):
         peak_dbfs: float,
         peak_label: str = "",
         peak_hold_dbfs: Optional[np.ndarray] = None,
+        fundamental_freq: float = float("nan"),
+        note_label: str = "",
+        harmonic_freqs: Optional[np.ndarray] = None,
+        harmonic_dbfs: Optional[np.ndarray] = None,
     ) -> None:
         self._freqs = freqs
         self._mag_dbfs = mag_dbfs
@@ -303,6 +311,10 @@ class SpectrumPlotWidget(QWidget):
         self._peak_dbfs = float(peak_dbfs)
         self._peak_label = peak_label
         self._peak_hold_dbfs = peak_hold_dbfs
+        self._fundamental_freq = float(fundamental_freq)
+        self._note_label = note_label
+        self._harmonic_freqs = harmonic_freqs
+        self._harmonic_dbfs = harmonic_dbfs
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -468,33 +480,80 @@ class SpectrumPlotWidget(QWidget):
             p.setPen(QPen(QColor("#0D4CD9"), 1.35))
             p.drawPolyline(QPolygonF(spec_pts))
 
-        # Marcador do pico dominante + rótulo de frequência/nota
+        # Marcadores dos harmônicos detectados (esmeralda translúcido)
+        has_fundamental = (
+            math.isfinite(self._fundamental_freq)
+            and f_lo <= self._fundamental_freq <= f_hi
+        )
         if (
+            self._harmonic_freqs is not None
+            and self._harmonic_dbfs is not None
+            and self._harmonic_freqs.size > 0
+            and self._harmonic_freqs.size == self._harmonic_dbfs.size
+        ):
+            harm_line_pen = QPen(QColor(5, 150, 105, 85), 1.0, Qt.PenStyle.DotLine)
+            harm_dot_pen = QPen(QColor("#059669"), 1.4)
+            harm_dot_brush = QBrush(QColor("#D1FAE5"))
+            for hf, hdb in zip(self._harmonic_freqs.tolist(), self._harmonic_dbfs.tolist()):
+                if f_lo <= hf <= f_hi:
+                    hx = map_x(hf)
+                    hy = map_y(hdb)
+                    p.setPen(harm_line_pen)
+                    p.drawLine(QPointF(hx, hy), QPointF(hx, plot_rect.bottom()))
+                    p.setPen(harm_dot_pen)
+                    p.setBrush(harm_dot_brush)
+                    p.drawEllipse(QPointF(hx, hy), 3.3, 3.3)
+
+        # Marcador do pico dominante FFT (vermelho)
+        has_peak = (
             math.isfinite(self._peak_freq)
             and math.isfinite(self._peak_dbfs)
             and f_lo <= self._peak_freq <= f_hi
             and self._peak_dbfs > -95.0
-        ):
+        )
+        peak_matches_f0 = (
+            has_peak
+            and has_fundamental
+            and abs(self._peak_freq - self._fundamental_freq) <= max(2.0, 0.025 * self._fundamental_freq)
+        )
+
+        def draw_pill(anchor_x: float, anchor_y: float, text: str, bg: QColor) -> None:
+            p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(text) + 12
+            th = 20
+            bx = anchor_x + 8
+            if bx + tw > plot_rect.right() - 4:
+                bx = anchor_x - tw - 8
+            bx = max(plot_rect.left() + 4, bx)
+            by = max(plot_rect.top() + 6, min(plot_rect.bottom() - th - 4, anchor_y - th - 4))
+            pill = QRectF(bx, by, tw, th)
+            p.fillRect(pill, bg)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+
+        if has_peak:
             pk_x = map_x(self._peak_freq)
             pk_y = map_y(self._peak_dbfs)
             p.setPen(QPen(QColor("#DC2626"), 1.8))
             p.setBrush(QBrush(QColor("#FFFFFF")))
             p.drawEllipse(QPointF(pk_x, pk_y), 4.5, 4.5)
 
-            if self._peak_label:
-                p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
-                fm = p.fontMetrics()
-                tw = fm.horizontalAdvance(self._peak_label) + 12
-                th = 20
-                bx = pk_x + 8
-                if bx + tw > plot_rect.right() - 4:
-                    bx = pk_x - tw - 8
-                bx = max(plot_rect.left() + 4, bx)
-                by = max(plot_rect.top() + 6, pk_y - th - 4)
-                pill = QRectF(bx, by, tw, th)
-                p.fillRect(pill, QColor(220, 38, 38, 225))
-                p.setPen(QColor("#FFFFFF"))
-                p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._peak_label)
+            if self._peak_label and not peak_matches_f0:
+                draw_pill(pk_x, pk_y, self._peak_label, QColor(220, 38, 38, 215))
+
+        # Linha e badge da fundamental harmônica (nota musical)
+        if has_fundamental:
+            f0_x = map_x(self._fundamental_freq)
+            p.setPen(QPen(QColor(5, 150, 105, 190), 1.4, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(f0_x, plot_rect.top()), QPointF(f0_x, plot_rect.bottom()))
+
+            if self._note_label:
+                if peak_matches_f0 and has_peak:
+                    anchor_y = map_y(self._peak_dbfs)
+                else:
+                    anchor_y = plot_rect.top() + 28
+                draw_pill(f0_x, anchor_y, self._note_label, QColor(5, 150, 105, 235))
 
         p.restore()
 
