@@ -40,14 +40,13 @@ from PySide6.QtWidgets import (
 )
 
 try:
-    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-    from PySide6.QtMultimediaWidgets import QVideoWidget
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 
     _HAS_QT_MULTIMEDIA = True
 except Exception:
     QAudioOutput = None  # type: ignore[assignment]
     QMediaPlayer = None  # type: ignore[assignment]
-    QVideoWidget = None  # type: ignore[assignment]
+    QVideoSink = None  # type: ignore[assignment]
     _HAS_QT_MULTIMEDIA = False
 
 from mic_capture import save_audio_capture
@@ -71,7 +70,7 @@ from src.spectral import (
     estimate_harmonic_pitch,
 )
 from src.triggering import PeriodResult, TriggerResult, detect_signal_trigger, estimate_signal_period
-from src.ui import SpectrumPlotWidget, WaveformPlotWidget
+from src.ui import SpectrumPlotWidget, VideoDockWidget, WaveformPlotWidget
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -171,9 +170,14 @@ class MicOscilloscopeWindow(QMainWindow):
                 background-color: #0B3FB8;
             }
             QFrame#videoMiniplayer {
-                background-color: #0F172A;
-                border: 1px solid #334155;
-                border-radius: 6px;
+                background-color: #020617;
+                border: 1px solid #1E293B;
+            }
+            QPushButton#btnPip:checked {
+                background-color: #0D4CD9;
+                color: #FFFFFF;
+                border-color: #0A3BA8;
+                font-weight: bold;
             }
             QFrame#telemetryPanel {
                 background-color: #1A1F29;
@@ -195,6 +199,7 @@ class MicOscilloscopeWindow(QMainWindow):
         self._using_video_clock = False
         self._media_player = None
         self._audio_output = None
+        self._video_sink = None
         self._qt_last_pos_ms = 0
         self._qt_last_pos_time = 0.0
         self._last_video_scrub_time = 0.0
@@ -339,6 +344,13 @@ class MicOscilloscopeWindow(QMainWindow):
         self.chk_show_video.toggled.connect(self._on_show_video_toggled)
         self.chk_show_video.setVisible(False)
 
+        self.btn_pip = QPushButton("PiP")
+        self.btn_pip.setObjectName("btnPip")
+        self.btn_pip.setCheckable(True)
+        self.btn_pip.setToolTip("Soltar vídeo em janela flutuante Picture-in-Picture (sempre no topo) ou acoplar de volta")
+        self.btn_pip.clicked.connect(self._on_toolbar_pip_clicked)
+        self.btn_pip.setVisible(False)
+
         self.btn_close_file = QPushButton("Voltar p/ Mic")
         self.btn_close_file.clicked.connect(lambda: self._exit_file_mode(restart_mic=True))
 
@@ -352,58 +364,45 @@ class MicOscilloscopeWindow(QMainWindow):
         p_layout.addWidget(self.lbl_vol)
         p_layout.addWidget(self.chk_loop)
         p_layout.addWidget(self.chk_show_video)
+        p_layout.addWidget(self.btn_pip)
         p_layout.addWidget(self.btn_close_file)
         self.player_bar.setVisible(False)
         root.addWidget(self.player_bar)
 
-        # --- 2. GRÁFICOS PRINCIPAIS (ONDA + FFT) E MINIPLAYER DE VÍDEO COMPACTO AO LADO ---
+        # --- 2. ÁREA DOS GRÁFICOS (SUB-QMAINWINDOW COM DOCK LIVRE + PiP PARA VÍDEO) ---
+        self.plots_host = QMainWindow()
+        self.plots_host.setWindowFlags(Qt.WindowType.Widget)
+        self.plots_host.setDockNestingEnabled(True)
+        self.plots_host.setStyleSheet("QMainWindow { background-color: transparent; }")
+
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.wave_plot = WaveformPlotWidget()
         self.fft_plot = SpectrumPlotWidget()
         self.main_splitter.addWidget(self.wave_plot)
         self.main_splitter.addWidget(self.fft_plot)
+        self.main_splitter.setStretchFactor(0, 58)
+        self.main_splitter.setStretchFactor(1, 42)
+        self.plots_host.setCentralWidget(self.main_splitter)
 
-        self.video_container = QFrame()
-        self.video_container.setObjectName("videoMiniplayer")
-        self.video_container.setMinimumWidth(180)
-        self.video_container.setMaximumWidth(420)
-        v_layout = QVBoxLayout(self.video_container)
-        v_layout.setContentsMargins(6, 6, 6, 6)
-        v_layout.setSpacing(4)
-
-        lbl_vid_title = QLabel("Miniplayer de Vídeo")
-        lbl_vid_title.setStyleSheet("color: #CBD5E1; font-weight: 600; font-size: 11px;")
-        lbl_vid_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        v_layout.addWidget(lbl_vid_title)
+        self.video_dock = VideoDockWidget(self.plots_host)
+        self.video_dock.dock_area_requested.connect(self._dock_video_to)
+        self.video_dock.pip_toggled.connect(self._on_dock_pip_changed)
+        self.video_dock.hide_requested.connect(self._on_dock_hide_requested)
+        self.plots_host.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.video_dock)
+        self.video_dock.setVisible(False)
 
         if _HAS_QT_MULTIMEDIA:
-            self.video_widget = QVideoWidget()
-            self.video_widget.setMinimumSize(168, 110)
-            self.video_widget.setStyleSheet("background-color: #020617;")
-            v_layout.addWidget(self.video_widget, 1)
-
             self._media_player = QMediaPlayer(self)
             self._audio_output = QAudioOutput(self)
+            self._video_sink = QVideoSink(self)
             self._media_player.setAudioOutput(self._audio_output)
-            self._media_player.setVideoOutput(self.video_widget)
+            self._media_player.setVideoSink(self._video_sink)
+            self._video_sink.videoFrameChanged.connect(self.video_dock.frame_widget.on_video_frame)
             self._media_player.mediaStatusChanged.connect(self._on_media_status_changed)
             self._media_player.playbackStateChanged.connect(lambda _s: self._sync_player_buttons())
             self._media_player.errorOccurred.connect(self._on_media_error)
-        else:
-            self.video_widget = None
-            lbl_no_vid = QLabel("QtMultimedia indisponível")
-            lbl_no_vid.setStyleSheet("color: #94A3B8; font-size: 11px;")
-            lbl_no_vid.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            v_layout.addWidget(lbl_no_vid, 1)
 
-        self.video_container.setVisible(False)
-        self.main_splitter.addWidget(self.video_container)
-
-        # Prioridade visual para os gráficos (Onda + FFT ~82%, miniplayer ~18% quando aberto)
-        self.main_splitter.setStretchFactor(0, 48)
-        self.main_splitter.setStretchFactor(1, 36)
-        self.main_splitter.setStretchFactor(2, 16)
-        root.addWidget(self.main_splitter, 1)
+        root.addWidget(self.plots_host, 1)
 
         # --- 3. PAINEL ESCURO DE TELEMETRIA DE ÁUDIO ---
         pnl = QFrame()
@@ -601,24 +600,63 @@ class MicOscilloscopeWindow(QMainWindow):
         elif self.player is not None:
             self.player.seek_sample(clamped)
 
-    def _apply_splitter_proportions(self, show_video: bool) -> None:
-        total_w = max(800, self.main_splitter.width(), self.width() - 28)
-        if show_video:
-            vid_w = max(190, min(260, int(total_w * 0.19)))
-            rem = max(400, total_w - vid_w)
-            wave_w = int(rem * 0.56)
-            fft_w = rem - wave_w
-            self.main_splitter.setSizes([wave_w, fft_w, vid_w])
+    def _resize_video_dock_compact(self, area: Qt.DockWidgetArea) -> None:
+        """Mantém o miniplayer compacto para que os gráficos permaneçam predominantes."""
+        if self.video_dock.isFloating() or not self.video_dock.isVisible():
+            return
+        host_w = max(800, self.plots_host.width(), self.width() - 28)
+        host_h = max(360, self.plots_host.height(), int(self.height() * 0.62))
+        if area in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea):
+            vid_w = max(195, min(260, int(host_w * 0.19)))
+            self.plots_host.resizeDocks([self.video_dock], [vid_w], Qt.Orientation.Horizontal)
         else:
-            wave_w = int(total_w * 0.58)
-            fft_w = total_w - wave_w
-            self.main_splitter.setSizes([wave_w, fft_w, 0])
+            vid_h = max(130, min(185, int(host_h * 0.28)))
+            self.plots_host.resizeDocks([self.video_dock], [vid_h], Qt.Orientation.Vertical)
+
+    def _dock_video_to(self, area: Qt.DockWidgetArea) -> None:
+        """Acopla o vídeo em Esquerda, Direita, Topo ou Base com proporção compacta."""
+        if self._loaded_audio is None or not self._loaded_audio.has_video:
+            return
+        if self.video_dock.isFloating():
+            self.video_dock.set_pip_mode(False)
+        self.plots_host.addDockWidget(area, self.video_dock)
+        self.video_dock.setVisible(True)
+        self.chk_show_video.blockSignals(True)
+        self.chk_show_video.setChecked(True)
+        self.chk_show_video.blockSignals(False)
+        self._resize_video_dock_compact(area)
+
+    def _on_toolbar_pip_clicked(self, checked: bool) -> None:
+        if self._loaded_audio is None or not self._loaded_audio.has_video:
+            return
+        if not self.video_dock.isVisible():
+            self.chk_show_video.blockSignals(True)
+            self.chk_show_video.setChecked(True)
+            self.chk_show_video.blockSignals(False)
+            self.video_dock.setVisible(True)
+        self.video_dock.set_pip_mode(checked)
+        if not checked:
+            self._resize_video_dock_compact(self.video_dock.last_dock_area)
+
+    def _on_dock_pip_changed(self, floating: bool) -> None:
+        self.btn_pip.blockSignals(True)
+        self.btn_pip.setChecked(floating)
+        self.btn_pip.blockSignals(False)
+        if not floating and self.video_dock.isVisible():
+            self._resize_video_dock_compact(self.video_dock.last_dock_area)
+
+    def _on_dock_hide_requested(self) -> None:
+        self.video_dock.setVisible(False)
+        self.chk_show_video.blockSignals(True)
+        self.chk_show_video.setChecked(False)
+        self.chk_show_video.blockSignals(False)
 
     def _on_show_video_toggled(self, checked: bool) -> None:
         has_vid = self._loaded_audio is not None and self._loaded_audio.has_video
         visible = bool(checked and has_vid)
-        self.video_container.setVisible(visible)
-        self._apply_splitter_proportions(visible)
+        self.video_dock.setVisible(visible)
+        if visible and not self.video_dock.isFloating():
+            self._resize_video_dock_compact(self.video_dock.last_dock_area)
 
     def _on_media_status_changed(self, status) -> None:
         if not self._using_video_clock or self._loaded_audio is None:
@@ -734,13 +772,27 @@ class MicOscilloscopeWindow(QMainWindow):
         self.player_bar.setVisible(True)
 
         self.chk_show_video.setVisible(audio.has_video)
+        self.btn_pip.setVisible(audio.has_video)
         if audio.has_video:
+            self.video_dock.frame_widget.clear("Carregando vídeo...")
+            self.video_dock.lbl_title.setText(f"Vídeo · {name_txt}" if len(name_txt) <= 18 else "Vídeo")
             self.chk_show_video.blockSignals(True)
             self.chk_show_video.setChecked(True)
             self.chk_show_video.blockSignals(False)
-        show_vid = bool(audio.has_video and self.chk_show_video.isChecked())
-        self.video_container.setVisible(show_vid)
-        self._apply_splitter_proportions(show_vid)
+            self.video_dock.setVisible(True)
+            if not self.video_dock.isFloating():
+                self._resize_video_dock_compact(self.video_dock.last_dock_area)
+            self.btn_pip.blockSignals(True)
+            self.btn_pip.setChecked(self.video_dock.isFloating())
+            self.btn_pip.blockSignals(False)
+        else:
+            self.video_dock.frame_widget.clear()
+            if self.video_dock.isFloating():
+                self.video_dock.set_pip_mode(False)
+            self.video_dock.setVisible(False)
+            self.btn_pip.blockSignals(True)
+            self.btn_pip.setChecked(False)
+            self.btn_pip.blockSignals(False)
 
         mode_title = "Player Vídeo + FFT" if audio.has_video else "Player FFT"
         self.setWindowTitle(f"Song Analyzer — {mode_title}: {audio.path.name}")
@@ -759,8 +811,14 @@ class MicOscilloscopeWindow(QMainWindow):
         self._close_player()
         self.player_bar.setVisible(False)
         self.chk_show_video.setVisible(False)
-        self.video_container.setVisible(False)
-        self._apply_splitter_proportions(False)
+        self.btn_pip.setVisible(False)
+        self.btn_pip.blockSignals(True)
+        self.btn_pip.setChecked(False)
+        self.btn_pip.blockSignals(False)
+        self.video_dock.frame_widget.clear()
+        if self.video_dock.isFloating():
+            self.video_dock.set_pip_mode(False)
+        self.video_dock.setVisible(False)
         self._apply_sample_rate(self._mic_sample_rate)
         self.setWindowTitle("Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone)")
         self._peak_hold_dbfs = None
@@ -1199,6 +1257,8 @@ class MicOscilloscopeWindow(QMainWindow):
         self._timer.stop()
         self._stop_stream()
         self._close_player()
+        if self.video_dock.isFloating():
+            self.video_dock.setVisible(False)
         super().closeEvent(event)
 
 
