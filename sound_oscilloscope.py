@@ -53,6 +53,13 @@ except Exception:
     _HAS_QT_MULTIMEDIA = False
 
 from sound_capture import save_audio_capture
+from src.analysis import (
+    PERFORMANCE_PROFILES,
+    PROFILE_ORDER,
+    AnalysisConfig,
+    PerformanceProfile,
+    analyze_audio_frame,
+)
 from src.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
     SUPPORTED_MEDIA_EXTENSIONS,
@@ -70,11 +77,10 @@ from src.spectral import (
     ChordResult,
     HarmonicPitchResult,
     SpectrumResult,
-    compute_oscilloscope_spectrum,
     estimate_chord_notes,
     estimate_harmonic_pitch,
 )
-from src.triggering import PeriodResult, TriggerResult, detect_signal_trigger, estimate_signal_period
+from src.triggering import PeriodResult, TriggerResult
 from src.ui import SpectrumPlotWidget, VideoDockWidget, WaveformPlotWidget
 
 
@@ -102,8 +108,10 @@ class SoundOscilloscopeWindow(QMainWindow):
     def __init__(
         self,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
-        fft_size: int = DEFAULT_FFT_SIZE,
+        fft_size: Optional[int] = None,
         auto_start_audio: bool = True,
+        profile: str = "full",
+        fps: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Sound Analyzer — Osciloscópio Digital & Analisador FFT em Tempo Real")
@@ -202,9 +210,15 @@ class SoundOscilloscopeWindow(QMainWindow):
 
         self.setAcceptDrops(True)
 
+        self._profile: PerformanceProfile = PERFORMANCE_PROFILES.get(
+            profile, PERFORMANCE_PROFILES["full"]
+        )
+        self._fps_override: Optional[int] = (
+            max(5, min(60, int(fps))) if fps is not None else None
+        )
         self._mic_sample_rate = int(sample_rate)
         self.sample_rate = int(sample_rate)
-        self.fft_size = int(fft_size)
+        self.fft_size = int(fft_size) if fft_size is not None else self._profile.fft_size
         self.sources: list[AudioSource] = []
         self.stream: Optional[AudioInputStream] = None
         self.player: Optional[AudioFilePlayer] = None
@@ -219,6 +233,7 @@ class SoundOscilloscopeWindow(QMainWindow):
 
         self._last_frame_counter = -1
         self._last_player_sample = -1
+        self._frame_seq = 0
         self._is_scrubbing = False
         self._samples: Optional[np.ndarray] = None
         self._trig: Optional[TriggerResult] = None
@@ -230,12 +245,13 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._peak_hold_dbfs: Optional[np.ndarray] = None
         self._status_flash_text = ""
 
-        self._build_ui()
-        self._populate_sources()
-
         self._timer = QTimer(self)
         self._timer.setInterval(UI_REFRESH_MS)
         self._timer.timeout.connect(self._on_tick)
+
+        self._build_ui()
+        self.apply_profile(self._profile.key, keep_fft_size=(fft_size is not None), reprocess=False)
+        self._populate_sources()
 
         if auto_start_audio:
             self._start_selected_source()
@@ -297,15 +313,27 @@ class SoundOscilloscopeWindow(QMainWindow):
         top_bar.addWidget(self.cmb_fft_size)
         root.addLayout(top_bar)
 
-        # --- 1.2 BARRA DE OPÇÕES DO ESPECTRO FFT (PICO, NOTA, ACORDES, PEAK HOLD) ---
+        # --- 1.2 BARRA DE OPÇÕES DO ESPECTRO FFT (PERFIL, PICO, NOTA, ACORDES, PEAK HOLD) ---
         fft_opts_frame = QFrame()
         fft_opts_frame.setObjectName("fftOptionsBar")
         fft_opts = QHBoxLayout(fft_opts_frame)
         fft_opts.setContentsMargins(10, 5, 10, 5)
-        fft_opts.setSpacing(12)
+        fft_opts.setSpacing(10)
+
+        lbl_profile = QLabel("Modo:")
+        lbl_profile.setStyleSheet("font-weight: 600;")
+        self.cmb_profile = QComboBox()
+        for key in PROFILE_ORDER:
+            prof = PERFORMANCE_PROFILES[key]
+            self.cmb_profile.addItem(prof.label, prof.key)
+        self.cmb_profile.setToolTip(
+            "Alterna o perfil de desempenho: 'Leve (Laptop)' usa 2048 amostras, 20 FPS e pula "
+            "análises pesadas desativadas; 'Só FFT' oculta a forma de onda para máxima economia de CPU"
+        )
+        self.cmb_profile.currentIndexChanged.connect(self._on_profile_changed)
 
         lbl_fft_opts = QLabel("Marcações FFT:")
-        lbl_fft_opts.setStyleSheet("font-weight: 600;")
+        lbl_fft_opts.setStyleSheet("font-weight: 600; margin-left: 6px;")
 
         self.chk_show_peak = QCheckBox("Mostrar Pico")
         self.chk_show_peak.setChecked(True)
@@ -335,6 +363,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.btn_reset_peak = QPushButton("Zerar Pico")
         self.btn_reset_peak.clicked.connect(self._reset_peak_hold)
 
+        fft_opts.addWidget(lbl_profile)
+        fft_opts.addWidget(self.cmb_profile)
         fft_opts.addWidget(lbl_fft_opts)
         fft_opts.addWidget(self.chk_show_peak)
         fft_opts.addWidget(self.chk_show_note)
@@ -726,13 +756,20 @@ class SoundOscilloscopeWindow(QMainWindow):
             self.txt_left.setText(f"Erro no player de vídeo:\n{error_string}")
             self._sync_player_buttons()
 
+    def _effective_fps(self) -> int:
+        return self._fps_override if self._fps_override is not None else self._profile.fps
+
+    def _update_panel_title(self) -> None:
+        self.lbl_panel_title.setText(
+            f"Telemetria de Áudio em Tempo Real (fs = {self.sample_rate} Hz | "
+            f"Modo: {self._profile.label} · {self._effective_fps()} FPS | A4 = 440 Hz)"
+        )
+
     def _apply_sample_rate(self, sr: int) -> None:
         self.sample_rate = max(8000, int(sr))
         nyq_khz = self.sample_rate / 2000.0
         self.cmb_fft_mode.setItemText(3, f"0 - Nyquist ({nyq_khz:.2f} kHz)")
-        self.lbl_panel_title.setText(
-            f"Telemetria de Áudio em Tempo Real (fs = {self.sample_rate} Hz | Afinação A4 = 440 Hz)"
-        )
+        self._update_panel_title()
         self._update_zoom_label()
 
     def _sync_player_buttons(self) -> None:
@@ -1053,10 +1090,112 @@ class SoundOscilloscopeWindow(QMainWindow):
         if not self.btn_pause.isChecked() and self.stream is not None:
             self._start_selected_source()
 
+    def _on_profile_changed(self, _index: int) -> None:
+        key = str(self.cmb_profile.currentData() or "full")
+        self.apply_profile(key, keep_fft_size=False, reprocess=True)
+
+    def apply_profile(
+        self,
+        profile_key: str,
+        *,
+        keep_fft_size: bool = False,
+        reprocess: bool = True,
+    ) -> None:
+        """Aplica um perfil modular de desempenho (Completo, Leve ou Só FFT)."""
+        prof = PERFORMANCE_PROFILES.get(profile_key, PERFORMANCE_PROFILES["full"])
+        self._profile = prof
+        self._frame_seq = 0
+
+        idx_prof = self.cmb_profile.findData(prof.key)
+        if idx_prof >= 0:
+            self.cmb_profile.blockSignals(True)
+            self.cmb_profile.setCurrentIndex(idx_prof)
+            self.cmb_profile.blockSignals(False)
+
+        eff_fps = self._effective_fps()
+        self._timer.setInterval(max(16, int(round(1000.0 / max(1, eff_fps)))))
+
+        self.wave_plot.set_antialiasing(prof.antialiasing)
+        self.fft_plot.set_antialiasing(prof.antialiasing)
+        self.wave_plot.setVisible(prof.show_waveform)
+        self.sld_win.setEnabled(prof.show_waveform)
+        self.sld_pan.setEnabled(prof.show_waveform)
+
+        self.chk_show_peak.blockSignals(True)
+        self.chk_show_peak.setChecked(prof.show_peak_by_default)
+        self.chk_show_peak.blockSignals(False)
+
+        self.chk_detect_chords.blockSignals(True)
+        self.chk_detect_chords.setChecked(prof.enable_chords_by_default)
+        self.chk_detect_chords.blockSignals(False)
+
+        self.chk_show_note.blockSignals(True)
+        self.chk_show_note.setChecked(prof.show_note_by_default)
+        self.chk_show_note.setEnabled(not prof.enable_chords_by_default)
+        self.chk_show_note.setToolTip(
+            "Exibe a linha da fundamental, harmônicos e nota musical monofônica no gráfico FFT"
+        )
+        self.chk_show_note.blockSignals(False)
+
+        if not prof.enable_chords_by_default:
+            self._chord = None
+        if not prof.always_compute_pitch and not prof.show_note_by_default:
+            self._pitch = None
+
+        target_fft = self.fft_size if keep_fft_size else prof.fft_size
+        fft_changed = target_fft != self.fft_size
+        if fft_changed:
+            idx_sz = self.cmb_fft_size.findData(target_fft)
+            if idx_sz >= 0:
+                self.cmb_fft_size.blockSignals(True)
+                self.cmb_fft_size.setCurrentIndex(idx_sz)
+                self.cmb_fft_size.blockSignals(False)
+            self.fft_size = target_fft
+            self._peak_hold_dbfs = None
+            cur_win = min(self.sld_win.value(), self.fft_size)
+            self.sld_win.blockSignals(True)
+            self.sld_win.setRange(64, self.fft_size)
+            self.sld_win.setValue(max(64, cur_win))
+            self.sld_win.blockSignals(False)
+            self._update_zoom_label()
+            if not self._has_media_open() and not self.btn_pause.isChecked() and self.stream is not None:
+                self._start_selected_source()
+
+        self._update_panel_title()
+
+        if reprocess:
+            if self._loaded_audio is not None and fft_changed:
+                pos = self._current_media_sample()
+                samples = self._loaded_audio.get_mono_window(pos, self.fft_size)
+                self._last_player_sample = pos
+                self.process_frame(samples, force_full=True)
+            elif self._samples is not None and self._samples.size > 0:
+                self.process_frame(self._samples, force_full=True)
+
+    def _current_analysis_config(self, *, run_slow: bool = True) -> AnalysisConfig:
+        chord_active = self.chk_detect_chords.isChecked()
+        pitch_needed = self._profile.always_compute_pitch or (
+            (not chord_active) and self.chk_show_note.isChecked()
+        )
+        return AnalysisConfig(
+            enable_waveform=self._profile.show_waveform,
+            enable_acf=self._profile.show_waveform and self._profile.enable_acf,
+            enable_pitch=run_slow and pitch_needed,
+            enable_chords=run_slow and chord_active,
+            enable_metrics=True,
+        )
+
     def _on_show_peak_toggled(self, _checked: bool) -> None:
         self._redraw_current_frame()
 
-    def _on_show_note_toggled(self, _checked: bool) -> None:
+    def _on_show_note_toggled(self, checked: bool) -> None:
+        if checked and self._pitch is None and not self.chk_detect_chords.isChecked():
+            if self._samples is not None and self._samples.size > 0:
+                self._pitch = estimate_harmonic_pitch(self._samples, self.sample_rate)
+            self._update_telemetry()
+        elif not checked and not self._profile.always_compute_pitch:
+            self._pitch = None
+            self._update_telemetry()
         self._redraw_current_frame()
 
     def _on_detect_chords_toggled(self, checked: bool) -> None:
@@ -1066,6 +1205,8 @@ class SoundOscilloscopeWindow(QMainWindow):
                 "Indisponível enquanto 'Detectar Acordes' estiver ativo "
                 "(a marcação monofônica é ocultada automaticamente)"
             )
+            if not self._profile.always_compute_pitch:
+                self._pitch = None
             if self._samples is not None and self._samples.size > 0:
                 self._chord = estimate_chord_notes(self._samples, self.sample_rate)
         else:
@@ -1073,6 +1214,13 @@ class SoundOscilloscopeWindow(QMainWindow):
                 "Exibe a linha da fundamental, harmônicos e nota musical monofônica no gráfico FFT"
             )
             self._chord = None
+            if (
+                self.chk_show_note.isChecked()
+                and self._pitch is None
+                and self._samples is not None
+                and self._samples.size > 0
+            ):
+                self._pitch = estimate_harmonic_pitch(self._samples, self.sample_rate)
         self._redraw_current_frame()
         self._update_telemetry()
 
@@ -1128,7 +1276,7 @@ class SoundOscilloscopeWindow(QMainWindow):
                 if pos != self._last_player_sample:
                     self._last_player_sample = pos
                     samples = self._loaded_audio.get_mono_window(pos, self.fft_size)
-                    self.process_frame(samples)
+                    self.process_frame(samples, force_full=False)
             return
 
         if self.btn_pause.isChecked() or self.stream is None:
@@ -1146,20 +1294,30 @@ class SoundOscilloscopeWindow(QMainWindow):
             return
 
         self._last_frame_counter = counter
-        self.process_frame(samples)
+        self.process_frame(samples, force_full=False)
 
-    def process_frame(self, samples: np.ndarray) -> None:
-        """Executa trigger, período, FFT, pitch harmônico, acordes (opcional) e métricas."""
-        self._samples = np.asarray(samples, dtype=np.float64).ravel()
-        self._trig = detect_signal_trigger(self._samples)
-        self._per = estimate_signal_period(self._samples, self.sample_rate, self._trig)
-        self._spec = compute_oscilloscope_spectrum(self._samples, self.sample_rate)
-        self._pitch = estimate_harmonic_pitch(self._samples, self.sample_rate)
-        if self.chk_detect_chords.isChecked():
-            self._chord = estimate_chord_notes(self._samples, self.sample_rate)
+    def process_frame(self, samples: np.ndarray, *, force_full: bool = True) -> None:
+        """Executa o pipeline DSP modular conforme o perfil ativo e atualiza a UI."""
+        run_slow = force_full or (self._frame_seq % max(1, self._profile.slow_divider) == 0)
+        self._frame_seq += 1
+
+        cfg = self._current_analysis_config(run_slow=run_slow)
+        res = analyze_audio_frame(samples, self.sample_rate, config=cfg)
+
+        self._samples = res.samples
+        self._trig = res.trigger
+        self._per = res.period
+        self._spec = res.spectrum
+        self._metrics = res.metrics
+
+        if run_slow:
+            self._pitch = res.pitch
+            self._chord = res.chord
         else:
-            self._chord = None
-        self._metrics = compute_audio_metrics(self._samples, self.sample_rate)
+            if not self.chk_detect_chords.isChecked():
+                self._chord = None
+            if not self._profile.always_compute_pitch and not self.chk_show_note.isChecked():
+                self._pitch = None
 
         if self.chk_peak_hold.isChecked():
             if self._peak_hold_dbfs is None or self._peak_hold_dbfs.size != self._spec.mag_dbfs.size:
@@ -1168,35 +1326,37 @@ class SoundOscilloscopeWindow(QMainWindow):
                 self._peak_hold_dbfs = np.maximum(self._peak_hold_dbfs, self._spec.mag_dbfs)
 
         self._redraw_current_frame()
-        self._update_telemetry()
+        if run_slow:
+            self._update_telemetry()
 
     def _redraw_current_frame(self) -> None:
-        if self._samples is None or self._trig is None or self._per is None or self._spec is None:
+        if self._samples is None or self._spec is None:
             return
 
-        valid_len = max(2, self._per.y_plot.size)
-        win_len = max(64, min(self.sld_win.value(), valid_len))
-        max_pan = max(0, valid_len - win_len)
-        pan_start = min(self.sld_pan.value(), max_pan)
+        if self._profile.show_waveform and self._trig is not None and self._per is not None:
+            valid_len = max(2, self._per.y_plot.size)
+            win_len = max(64, min(self.sld_win.value(), valid_len))
+            max_pan = max(0, valid_len - win_len)
+            pan_start = min(self.sld_pan.value(), max_pan)
 
-        self.sld_pan.blockSignals(True)
-        self.sld_pan.setRange(0, max(1, max_pan))
-        if self.sld_pan.value() > max_pan:
-            self.sld_pan.setValue(pan_start)
-        self.sld_pan.blockSignals(False)
+            self.sld_pan.blockSignals(True)
+            self.sld_pan.setRange(0, max(1, max_pan))
+            if self.sld_pan.value() > max_pan:
+                self.sld_pan.setValue(pan_start)
+            self.sld_pan.blockSignals(False)
 
-        x_min_ms = (pan_start / self.sample_rate) * 1e3
-        x_max_ms = ((pan_start + win_len) / self.sample_rate) * 1e3
-        metrics = self._metrics or compute_audio_metrics(self._samples, self.sample_rate)
+            x_min_ms = (pan_start / self.sample_rate) * 1e3
+            x_max_ms = ((pan_start + win_len) / self.sample_rate) * 1e3
+            metrics = self._metrics or compute_audio_metrics(self._samples, self.sample_rate)
 
-        self.wave_plot.set_data(
-            t_ms=self._per.t_plot_ms,
-            y=self._per.y_plot,
-            x_min_ms=x_min_ms,
-            x_max_ms=x_max_ms,
-            trig_level=self._trig.trig_level,
-            is_clipping=metrics.is_clipping,
-        )
+            self.wave_plot.set_data(
+                t_ms=self._per.t_plot_ms,
+                y=self._per.y_plot,
+                x_min_ms=x_min_ms,
+                x_max_ms=x_max_ms,
+                trig_level=self._trig.trig_level,
+                is_clipping=metrics.is_clipping,
+            )
 
         mode_idx = max(0, min(self.cmb_fft_mode.currentIndex(), len(FFT_VIEW_MODES) - 1))
         _, f_min, f_max_mode, is_log = FFT_VIEW_MODES[mode_idx]
@@ -1254,7 +1414,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         )
 
     def _update_telemetry(self) -> None:
-        if self._samples is None or self._trig is None or self._per is None or self._spec is None:
+        if self._samples is None or self._spec is None:
             return
 
         metrics = self._metrics or compute_audio_metrics(self._samples, self.sample_rate)
@@ -1270,6 +1430,8 @@ class SoundOscilloscopeWindow(QMainWindow):
             note_line = (
                 f"{note.formatted:17s} | f0 = {self._pitch.fundamental_hz:7.2f} Hz ({harm_tag})"
             )
+        elif self._pitch is None and not self._profile.always_compute_pitch:
+            note_line = "desativado (modo leve)"
         else:
             note_line = "sem nota tonal / silêncio"
 
@@ -1278,7 +1440,9 @@ class SoundOscilloscopeWindow(QMainWindow):
         else:
             peak_txt = "silêncio"
 
-        if self._per.is_periodic:
+        if self._per is None or self._per.method == "skipped":
+            acf_txt = "desativado (modo leve)"
+        elif self._per.is_periodic:
             acf_txt = f"{self._per.freq_hz:6.1f} Hz (T={self._per.period_sec * 1e3:.2f} ms)"
         else:
             acf_txt = "aperiódico"
@@ -1288,12 +1452,13 @@ class SoundOscilloscopeWindow(QMainWindow):
             if math.isfinite(self._spec.spectral_centroid_hz)
             else "---"
         )
+        trig_txt = self._trig.trig_str if self._trig is not None else "Só FFT (onda oculta)"
 
         left_lines = [
             f"NOTA (HARMÔNICOS): {note_line}",
             f"PICO FFT / ACF   : {peak_txt} | ACF: {acf_txt}",
             f"TAXA / RESOLUÇÃO : fs = {self.sample_rate} Hz | N = {self._samples.size} (df = {df_hz:.2f} Hz)",
-            f"TRIGGER / TIMBRE : {self._trig.trig_str} | Centróide: {centroid_txt}",
+            f"TRIGGER / TIMBRE : {trig_txt} | Centróide: {centroid_txt}",
         ]
         if self.chk_detect_chords.isChecked():
             if self._chord is not None and self._chord.valid:
@@ -1382,7 +1547,7 @@ class SoundOscilloscopeWindow(QMainWindow):
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone, Áudio ou Vídeo)."
+        description="Sound Analyzer — Osciloscópio Digital & Analisador FFT em Tempo Real."
     )
     parser.add_argument(
         "media_file",
@@ -1390,7 +1555,38 @@ def main() -> None:
         default=None,
         help="Opcional: caminho para um arquivo de áudio (.wav/.mp3/.flac/...) ou vídeo (.mp4/.mkv/.webm/...).",
     )
+    parser.add_argument(
+        "--profile",
+        choices=("full", "lite", "fft-only"),
+        default="full",
+        help="Perfil de desempenho: 'full' (Completo), 'lite' (Leve p/ laptop) ou 'fft-only' (Só FFT).",
+    )
+    parser.add_argument(
+        "--lite",
+        action="store_true",
+        help="Atalho para --profile lite (2048 amostras, 20 FPS, nota/acordes/ACF desativados).",
+    )
+    parser.add_argument(
+        "--fft-only",
+        action="store_true",
+        help="Atalho para --profile fft-only (modo leve + oculta forma de onda).",
+    )
+    parser.add_argument(
+        "--fft-size",
+        type=int,
+        choices=(2048, 4096, 8192),
+        default=None,
+        help="Sobrepõe o tamanho do bloco FFT inicial (2048, 4096 ou 8192 amostras).",
+    )
+    parser.add_argument(
+        "--fps",
+        type=int,
+        default=None,
+        help="Sobrepõe a taxa alvo de atualização da interface em FPS (ex.: 15, 20, 30).",
+    )
     args, qt_args = parser.parse_known_args()
+
+    profile_key = "fft_only" if args.fft_only else ("lite" if args.lite else args.profile.replace("-", "_"))
 
     app = QApplication([sys.argv[0], *qt_args])
     # Permite encerrar limpo com Ctrl+C no terminal
@@ -1399,7 +1595,12 @@ def main() -> None:
     sig_timer.start(200)
     sig_timer.timeout.connect(lambda: None)
 
-    window = SoundOscilloscopeWindow(auto_start_audio=(args.media_file is None))
+    window = SoundOscilloscopeWindow(
+        fft_size=args.fft_size,
+        auto_start_audio=(args.media_file is None),
+        profile=profile_key,
+        fps=args.fps,
+    )
     if args.media_file:
         try:
             window.open_audio_file(args.media_file, auto_play=True)

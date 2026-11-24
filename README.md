@@ -13,6 +13,7 @@ Projeto portado e adaptado de `pbl2-pds/tools/octave/uart_oscilloscope.m` e suas
   - Modos de visualização: `0–2 kHz`, `0–5 kHz`, `0–10 kHz`, `0–Nyquist` e **Escala Logarítmica (`20 Hz – 20 kHz`)**.
   - **Toggles independentes de marcação no espectro**: `Mostrar Pico` (pico dominante FFT) e `Mostrar Nota` (nota musical monofônica + harmônicos).
   - **Detecção Opcional de Acordes / Polifonia** (`estimate_chord_notes`): identifica notas individuais simultâneas com oitava e nome do acorde (ex.: `C4 + E4 + G4 (C)`), ocultando automaticamente a marcação monofônica no espectro enquanto ativa.
+  - **Perfis de Desempenho Modulares (`Modo: Completo | Leve (Laptop) | Só FFT`)**: pipeline sob demanda (`src/analysis/pipeline.py`) que pula análises pesadas desativadas (pitch harmônico, acordes, ACF e até forma de onda), reduz bloco FFT para `2048 am.` e taxa de atualização para `20 FPS` com *antialiasing* desligado — ideal para laptops modestos.
   - **Peak Hold** (envelope de picos) com botão de reset.
 - **Telemetria de Áudio**:
   - **Nota Musical via Harmônicas** (`estimate_harmonic_pitch`) com desvio em *cents* (`A4 = 440 Hz`) e marcação visual dos harmônicos no espectro — identifica corretamente notas graves mesmo quando o pico FFT dominante cai no 2º, 3º ou 4º harmônico (ou quando a fundamental está atenuada).
@@ -33,6 +34,12 @@ Projeto portado e adaptado de `pbl2-pds/tools/octave/uart_oscilloscope.m` e suas
 
 ```bash
 python3 sound_oscilloscope.py
+# Modo leve para notebooks mais fracos (2048 amostras, 20 FPS, nota/acordes/ACF desativados):
+python3 sound_oscilloscope.py --lite
+# Modo ultra leve (apenas espectro FFT, oculta forma de onda):
+python3 sound_oscilloscope.py --fft-only
+# Personalizar bloco FFT e FPS:
+python3 sound_oscilloscope.py --lite --fft-size 2048 --fps 15
 # Ou abrir diretamente um arquivo de áudio/vídeo no modo player:
 python3 sound_oscilloscope.py /caminho/para/musica.mp3
 python3 sound_oscilloscope.py /caminho/para/video.mp4
@@ -63,5 +70,6 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_oscilloscope.py
 | `src/spectral/computeOscilloscopeSpectrum.m` | `src/spectral/spectrum.py` | FFT unilateral com Hann, dBFS e interpolação parabólica |
 | *(Novo)* | `src/spectral/harmonic_pitch.py` | Nota musical monofônica por série harmônica (FFT) |
 | *(Novo)* | `src/spectral/chord_detector.py` | Detecção polifônica opcional de notas individuais e acordes |
+| *(Novo)* | `src/analysis/pipeline.py` | Pipeline modular sob demanda e perfis (`Completo`, `Leve`, `Só FFT`) |
 | `src/conditioning/*` | `src/metrics/audio_metrics.py` | RMS/Pico dBFS, Crest Factor, ZCR, Clipping e Nota Musical |
 | `tests/testOscilloscope.m` | `tests/test_oscilloscope.py` | Testes unitários de DSP, acordes, salvamento e GUI offscreen |

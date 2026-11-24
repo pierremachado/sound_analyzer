@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from sound_capture import save_audio_capture
+from src.analysis import PERFORMANCE_PROFILES, AnalysisConfig, analyze_audio_frame
 from src.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
     SUPPORTED_VIDEO_EXTENSIONS,
@@ -579,6 +580,96 @@ def test_audio_file_player_wav_mp3_and_gui() -> None:
         app.processEvents()
 
 
+def test_modular_pipeline_and_lite_profiles() -> None:
+    """Pipeline modular deve pular estágios desativados e perfis leves devem poupar CPU."""
+    fs = 44100.0
+    n = 2048
+    t = np.arange(n, dtype=np.float64) / fs
+    sig = 0.5 * np.sin(2.0 * np.pi * 440.0 * t) + 0.2 * np.sin(2.0 * np.pi * 880.0 * t)
+
+    # 1. Pipeline mínimo (Só FFT + métricas): pula trigger, ACF, pitch e acordes
+    res_min = analyze_audio_frame(
+        sig,
+        fs,
+        config=AnalysisConfig(
+            enable_waveform=False,
+            enable_acf=False,
+            enable_pitch=False,
+            enable_chords=False,
+            enable_metrics=True,
+        ),
+    )
+    assert abs(res_min.spectrum.peak_frequency - 440.0) < 1.0
+    assert res_min.trigger is None
+    assert res_min.period is None
+    assert res_min.pitch is None
+    assert res_min.chord is None
+    assert res_min.metrics is not None
+
+    # 2. Onda alinhada sem ACF (usado no modo Leve)
+    res_no_acf = analyze_audio_frame(
+        sig,
+        fs,
+        config=AnalysisConfig(
+            enable_waveform=True,
+            enable_acf=False,
+            enable_pitch=False,
+            enable_chords=False,
+            enable_metrics=True,
+        ),
+    )
+    assert res_no_acf.trigger is not None
+    assert res_no_acf.period is not None
+    assert res_no_acf.period.method == "skipped"
+    assert res_no_acf.period.y_plot.size > 0
+    assert res_no_acf.pitch is None
+
+    # 3. GUI offscreen: inicia em modo Leve (--lite) e alterna para Só FFT e Completo
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from sound_oscilloscope import SoundOscilloscopeWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = SoundOscilloscopeWindow(sample_rate=44100, auto_start_audio=False, profile="lite")
+    assert win.fft_size == PERFORMANCE_PROFILES["lite"].fft_size == 2048
+    assert not win.chk_show_note.isChecked()
+    assert not win.chk_detect_chords.isChecked()
+    assert not win.fft_plot._antialiasing
+    assert not win.wave_plot.isHidden()
+
+    # Em modo leve com Mostrar Nota desmarcado, pitch e ACF são pulados
+    win.process_frame(sig)
+    assert win._pitch is None
+    assert win._per is not None and win._per.method == "skipped"
+    assert "desativado (modo leve)" in win.txt_left.text()
+
+    # Ligar Mostrar Nota sob demanda dentro do modo leve calcula pitch imediatamente
+    win.chk_show_note.setChecked(True)
+    assert win._pitch is not None and win._pitch.valid
+    assert frequency_to_musical_note(win._pitch.fundamental_hz).note_name == "A4"
+
+    # Alternar para Só FFT (Ultra Leve) oculta o gráfico de forma de onda e pula trigger/ACF
+    win.apply_profile("fft_only")
+    assert win.wave_plot.isHidden()
+    assert not win.sld_win.isEnabled()
+    assert win._trig is None and win._per is None
+    assert "Só FFT (onda oculta)" in win.txt_left.text()
+    pm_fft_only = win.grab()
+    assert pm_fft_only.width() > 0 and pm_fft_only.height() > 0
+
+    # Retornar para Completo restaura onda, 4096 amostras, antialiasing e pitch/ACF
+    win.apply_profile("full")
+    assert not win.wave_plot.isHidden()
+    assert win.fft_size == 4096
+    assert win.fft_plot._antialiasing
+    assert win._trig is not None and win._per is not None and win._per.is_periodic
+    assert win._pitch is not None and win._pitch.valid
+
+    win.close()
+    app.processEvents()
+
+
 def main() -> None:
     test_trigger_and_period_sine_440hz()
     test_period_complex_harmonic_tone()
@@ -586,6 +677,7 @@ def main() -> None:
     test_audio_metrics_and_musical_notes()
     test_harmonic_pitch_low_notes_and_edge_cases()
     test_chord_detection_polyphonic_and_naming()
+    test_modular_pipeline_and_lite_profiles()
     test_save_capture_and_gui_offscreen()
     test_audio_file_player_wav_mp3_and_gui()
     print("Todos os testes do Sound Analyzer passaram com sucesso!")

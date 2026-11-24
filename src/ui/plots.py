@@ -66,8 +66,13 @@ class WaveformPlotWidget(QWidget):
         self._x_max_ms = 35.0
         self._trig_level = 0.0
         self._is_clipping = False
+        self._antialiasing = True
         self._y_min = -1.08
         self._y_max = 1.08
+
+    def set_antialiasing(self, enabled: bool) -> None:
+        self._antialiasing = bool(enabled)
+        self.update()
 
     def set_data(
         self,
@@ -88,7 +93,7 @@ class WaveformPlotWidget(QWidget):
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, self._antialiasing)
 
         w = self.width()
         h = self.height()
@@ -284,11 +289,16 @@ class SpectrumPlotWidget(QWidget):
         self._show_note = True
         self._chord_notes: list[tuple[float, float, str]] = []
         self._chord_summary = ""
+        self._antialiasing = True
         self._f_min = 0.0
         self._f_max = 5000.0
         self._log_scale = False
         self._y_min = -120.0
         self._y_max = 5.0
+
+    def set_antialiasing(self, enabled: bool) -> None:
+        self._antialiasing = bool(enabled)
+        self.update()
 
     def set_data(
         self,
@@ -331,7 +341,7 @@ class SpectrumPlotWidget(QWidget):
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, self._antialiasing)
 
         w = self.width()
         h = self.height()
