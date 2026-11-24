@@ -1,15 +1,8 @@
-"""Métricas de nível de áudio e mapeamento de frequência para nota musical."""
+"""Métricas básicas de nível de áudio (RMS, Pico, Vpp e Clipping)."""
 
-from .audio_metrics import (
-    AudioMetrics,
-    NoteInfo,
-    compute_audio_metrics,
-    frequency_to_musical_note,
-)
+from .audio_metrics import AudioMetrics, compute_audio_metrics
 
 __all__ = [
     "AudioMetrics",
-    "NoteInfo",
     "compute_audio_metrics",
-    "frequency_to_musical_note",
 ]

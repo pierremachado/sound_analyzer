@@ -1,75 +1,61 @@
-# Sound Analyzer — Osciloscópio Digital & Analisador FFT
+# Sound Analyzer Mini (`fft-only`)
 
-Projeto portado e adaptado de `pbl2-pds/tools/octave/uart_oscilloscope.m` e suas dependências para **Python + PySide6 + NumPy**, substituindo a comunicação serial com o Arduino/ATmega2560 pela captura em tempo real do **microfone** (ou do **monitor de áudio do sistema** no PipeWire/PulseAudio) e pela análise de arquivos de áudio/vídeo.
+Versão enxuta em miniatura do **Sound Analyzer** em **Python + PySide6 + NumPy**, focada exclusivamente em:
 
-## Recursos
+- **Forma de Onda (Soundwave)** em tempo real com alinhamento por trigger automático e alerta de clipping.
+- **Espectro de Magnitude FFT (dBFS)** com janela de Hann, faixas lineares (`0–2 kHz`, `0–5 kHz`, `0–10 kHz`, `0–Nyquist`) e **escala logarítmica (`20 Hz–20 kHz`)**.
+- **Detecção de Pico FFT** (opcional na interface via `Detectar Pico` ou flag `--no-peak`), com interpolação parabólica sub-bin.
+- **Telemetria Básica** compacta: Pico FFT (Hz / dBFS), resolução espectral (`fs`, `N`, `df`), RMS (dBFS), Pico (dBFS), `Vpp`, estado do trigger e clipping.
+- **Gerenciamento de Entrada**: troca ao vivo entre **Microfone Padrão**, **Monitor do Sistema / Áudio do PC** (PipeWire/PulseAudio) e dispositivos individuais (com fallback PyAudio/sounddevice), botão `Atualizar` e `Pausar/Continuar`.
 
-- **Forma de Onda em Tempo Real (Qt6 QPainter ~33 FPS)**:
-  - Alinhamento automático por **Trigger Auto com histerese** (`detect_signal_trigger`).
-  - Controles de **Janela (Zoom)** e **Pan/Scroll** funcionando ao vivo ou com o sinal pausado.
-  - Alerta visual de **Clipping** quando o sinal atinge `±1.0`.
-- **Espectro de Magnitude FFT em Tempo Real (dBFS)**:
-  - Janela de Hann + espectro unilateral normalizado (`0 dBFS` = senoide de escala cheia) com **interpolação parabólica sub-bin** para precisão de frequência.
-  - Modos de visualização: `0–2 kHz`, `0–5 kHz`, `0–10 kHz`, `0–Nyquist` e **Escala Logarítmica (`20 Hz – 20 kHz`)**.
-  - **Toggles independentes de marcação no espectro**: `Mostrar Pico` (pico dominante FFT) e `Mostrar Nota` (nota musical monofônica + harmônicos).
-  - **Detecção Opcional de Acordes / Polifonia** (`estimate_chord_notes`): identifica notas individuais simultâneas com oitava e nome do acorde (ex.: `C4 + E4 + G4 (C)`), ocultando automaticamente a marcação monofônica no espectro enquanto ativa.
-  - **Perfis de Desempenho Modulares (`Modo: Completo | Leve (Laptop) | Só FFT`)**: pipeline sob demanda (`src/analysis/pipeline.py`) que pula análises pesadas desativadas (pitch harmônico, acordes, ACF e até forma de onda), reduz bloco FFT para `2048 am.` e taxa de atualização para `20 FPS` com *antialiasing* desligado — ideal para laptops modestos.
-  - **Peak Hold** (envelope de picos) com botão de reset.
-- **Telemetria de Áudio**:
-  - **Nota Musical via Harmônicas** (`estimate_harmonic_pitch`) com desvio em *cents* (`A4 = 440 Hz`) e marcação visual dos harmônicos no espectro — identifica corretamente notas graves mesmo quando o pico FFT dominante cai no 2º, 3º ou 4º harmônico (ou quando a fundamental está atenuada).
-  - **Notas de Acorde** (`ACORDE (NOTAS)`) quando o modo polifônico opcional está ativo.
-  - Pico FFT + frequência fundamental e período via **autocorrelação normalizada por FFT**.
-  - Nível **RMS (dBFS)**, **Pico (dBFS)**, **Crest Factor (dB)**, **DC Offset**, **ZCR (Hz)** e **Centróide Espectral (Hz)**.
-- **Fontes de Áudio & Player de Áudio/Vídeo**:
-  - **PipeWire / PulseAudio (`parec`)** em thread dedicada com *ring buffer* contínuo (permite escolher **Microfone Padrão**, **Monitor do Sistema / Áudio do PC** ou dispositivos individuais).
-  - **Player de Áudio e Vídeo Integrado**: suporta os principais formatos de áudio (`.wav`, `.mp3`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.wma`, `.aiff`, `.alac`, `.caf`, etc.) e vídeo (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, `.wmv`, `.flv`, `.ts`, `.ogv`, etc.). Abra pelo botão `Abrir Áudio/Vídeo...`, arrastando o arquivo para a janela ou passando o caminho via terminal.
-  - **Miniplayer de Vídeo Acoplável + Picture-in-Picture (PiP)**: ao abrir um vídeo, renderiza via `QVideoSink` + `QPainter` dentro de um `QDockWidget` dedicado aos gráficos — arrastável livremente para **Esquerda**, **Direita**, **Topo** ou **janela solta PiP sempre no topo**, além de botões rápidos (`←`, `↑`, `→`, `PiP`, `×`) e sincronia exata com a **FFT instantânea** do áudio.
-  - Fallback nativo via **PyAudio** / **sounddevice** caso PipeWire/PulseAudio não esteja ativo.
-- **Captura e Salvamento (`CAPTURAR E SALVAR`)**:
-  - Salva automaticamente `.wav` (PCM 16-bit) e `.mat` (compatível com Octave/MATLAB) em `data/`, além do screenshot `_osc.png` em `outputs/`.
+Módulos pesados/extras (reconhecimento de notas, acordes, autocorrelação/ACF, player de áudio/vídeo, PiP, docks e exportação `.wav`/`.mat`) foram removidos desta branch.
 
 ## Como Executar
 
-### Osciloscópio + FFT em Tempo Real (Microfone, Áudio ou Vídeo)
+As opções de desempenho (**FPS**, **Antialiasing** e **Quantidade de Amostras**) são definidas via flags de linha de comando antes de abrir a interface:
 
 ```bash
+# Padrão (30 FPS, 2048 amostras, antialiasing desativado)
 python3 sound_oscilloscope.py
-# Modo leve para notebooks mais fracos (2048 amostras, 20 FPS, nota/acordes/ACF desativados):
-python3 sound_oscilloscope.py --lite
-# Modo ultra leve (apenas espectro FFT, oculta forma de onda):
-python3 sound_oscilloscope.py --fft-only
-# Personalizar bloco FFT e FPS:
-python3 sound_oscilloscope.py --lite --fft-size 2048 --fps 15
-# Ou abrir diretamente um arquivo de áudio/vídeo no modo player:
-python3 sound_oscilloscope.py /caminho/para/musica.mp3
-python3 sound_oscilloscope.py /caminho/para/video.mp4
+
+# Exemplo customizado (60 FPS, 4096 amostras, antialiasing ativado)
+python3 sound_oscilloscope.py --fps 60 --samples 4096 --antialiasing
+
+# Ultra leve (15 FPS, 1024 amostras, sem antialiasing, iniciando sem pico)
+python3 sound_oscilloscope.py --fps 15 --samples 1024 --no-antialiasing --no-peak
+
+# Listar entradas disponíveis (microfones / monitor do sistema) e selecionar uma
+python3 sound_oscilloscope.py --list-devices
+python3 sound_oscilloscope.py --device-index 1 --fps 60 --samples 2048
 ```
 
-### Captura Rápida via Terminal (equivalente ao `uart_capture.m`)
+### Flags Disponíveis
 
-```bash
-python3 sound_capture.py --list-devices
-python3 sound_capture.py --duration 1.0 --plot
-```
+| Flag | Padrão | Descrição |
+|---|---|---|
+| `--fps INT` | `30` | Taxa alvo de atualização da interface em FPS (`5`–`240`) |
+| `--samples INT` / `--fft-size INT` | `2048` | Quantidade de amostras por bloco FFT/Onda (`256`–`32768`) |
+| `--antialiasing` / `--no-antialiasing` | `--no-antialiasing` | Ativa ou desativa antialiasing na renderização |
+| `--rate INT` / `--sample-rate INT` | `44100` | Taxa de amostragem de captura em Hz |
+| `--device-index INT` | `0` | Índice inicial da entrada de áudio (`--list-devices`) |
+| `--list-devices` | — | Lista microfones, monitores do sistema e dispositivos e encerra |
+| `--no-peak` | ativo | Inicia com a detecção de pico FFT desativada |
 
-### Testes Automatizados
+## Testes Automatizados
 
 ```bash
 QT_QPA_PLATFORM=offscreen python3 tests/test_oscilloscope.py
 ```
 
-## Estrutura do Projeto (Mapeamento do Original em Octave)
+## Estrutura da Branch `fft-only`
 
-| Original (`pbl2-pds/tools/octave`) | Novo (`sound_analyzer`) | Função |
-|---|---|---|
-| `uart_oscilloscope.m` | `sound_oscilloscope.py` | Interface em tempo real (Onda + FFT + Telemetria + Controles) |
-| `uart_capture.m` | `sound_capture.py` | Captura de bloco e salvamento automático (`.wav` + `.mat`) |
-| `serial(...)` | `src/audio/stream.py` | Stream contínuo de áudio com ring buffer (`parec` / `pyaudio`) |
-| `src/triggering/detectSignalTrigger.m` | `src/triggering/trigger.py` | Trigger automático com histerese adaptado para `[-1, 1]` |
-| `src/triggering/estimateSignalPeriod.m` | `src/triggering/period.py` | Estimativa de fundamental via autocorrelação FFT + cruzamentos |
-| `src/spectral/computeOscilloscopeSpectrum.m` | `src/spectral/spectrum.py` | FFT unilateral com Hann, dBFS e interpolação parabólica |
-| *(Novo)* | `src/spectral/harmonic_pitch.py` | Nota musical monofônica por série harmônica (FFT) |
-| *(Novo)* | `src/spectral/chord_detector.py` | Detecção polifônica opcional de notas individuais e acordes |
-| *(Novo)* | `src/analysis/pipeline.py` | Pipeline modular sob demanda e perfis (`Completo`, `Leve`, `Só FFT`) |
-| `src/conditioning/*` | `src/metrics/audio_metrics.py` | RMS/Pico dBFS, Crest Factor, ZCR, Clipping e Nota Musical |
-| `tests/testOscilloscope.m` | `tests/test_oscilloscope.py` | Testes unitários de DSP, acordes, salvamento e GUI offscreen |
+```text
+sound_oscilloscope.py          # App compacto (UI em miniatura + CLI flags)
+src/
+├── audio/stream.py            # Captura em tempo real (parec / pyaudio / sounddevice)
+├── metrics/audio_metrics.py   # Telemetria básica (RMS, Pico, Vpp, DC, Clipping)
+├── spectral/spectrum.py       # FFT unilateral com Hann, dBFS e pico sub-bin
+├── triggering/trigger.py      # Trigger automático com histerese
+└── ui/plots.py                # Widgets QPainter leves (Waveform + Spectrum)
+tests/test_oscilloscope.py     # Testes unitários e GUI offscreen
+```

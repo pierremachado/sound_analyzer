@@ -1,13 +1,14 @@
-"""Espectro unilateral de magnitude com janela de Hann em dBFS.
+"""Espectro unilateral de magnitude com janela de Hann em dBFS e detecção de pico.
 
-Portado e adaptado de `computeOscilloscopeSpectrum.m` (pbl2-pds/tools/octave)
-para sinais de áudio normalizados em [-1.0, +1.0] (0 dBFS = senoide de amplitude 1.0),
-com interpolação parabólica sub-bin para estimativa precisa de pico de frequência.
+Adaptado para sinais de áudio normalizados em [-1.0, +1.0] (0 dBFS = senoide de
+amplitude 1.0), com remoção de DC ponderada pela janela e interpolação parabólica
+sub-bin para estimativa precisa de pico de frequência.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import numpy as np
 
 
@@ -19,14 +20,32 @@ class SpectrumResult:
     peak_frequency: float
     peak_bin_frequency: float
     peak_dbfs: float
-    spectral_centroid_hz: float
+
+
+@lru_cache(maxsize=16)
+def _hann_window(n: int) -> tuple[np.ndarray, float]:
+    """Retorna janela de Hann e sua soma em cache por tamanho de bloco."""
+    if n > 2:
+        idx = np.arange(n, dtype=np.float64)
+        win = 0.5 * (1.0 - np.cos(2.0 * np.pi * idx / (n - 1)))
+    else:
+        win = np.ones(n, dtype=np.float64)
+    return win, float(np.sum(win))
+
+
+@lru_cache(maxsize=16)
+def _rfft_freq_axis(n: int, fs: float) -> np.ndarray:
+    """Retorna eixo de frequências unilateral em cache por (N, fs)."""
+    return np.fft.rfftfreq(n, d=1.0 / fs)
 
 
 def compute_oscilloscope_spectrum(
     samples: np.ndarray,
     sampling_frequency: float,
+    *,
+    detect_peak: bool = True,
 ) -> SpectrumResult:
-    """Calcula FFT unilateral com janela de Hann, magnitude em dBFS e pico refinado."""
+    """Calcula FFT unilateral com janela de Hann, magnitude em dBFS e pico opcional."""
     arr = np.asarray(samples, dtype=np.float64).ravel()
     n = arr.size
     fs = float(sampling_frequency)
@@ -40,18 +59,10 @@ def compute_oscilloscope_spectrum(
             peak_frequency=float("nan"),
             peak_bin_frequency=float("nan"),
             peak_dbfs=float("nan"),
-            spectral_centroid_hz=float("nan"),
         )
 
-    if n > 2:
-        idx = np.arange(n, dtype=np.float64)
-        win = 0.5 * (1.0 - np.cos(2.0 * np.pi * idx / (n - 1)))
-    else:
-        win = np.ones(n, dtype=np.float64)
-
-    win_sum = float(np.sum(win))
-    # Subtrai a média ponderada pela janela para remover DC real sem injetar
-    # componente artificial em 0 Hz causada por ciclos incompletos na borda.
+    win, win_sum = _hann_window(n)
+    # Remove DC ponderado pela janela para evitar vazamento artificial em 0 Hz
     dc_weighted = float(np.dot(arr, win) / win_sum) if win_sum > 1e-12 else float(np.mean(arr))
     s_ac = arr - dc_weighted
     y_fft = np.fft.rfft(s_ac * win)
@@ -62,21 +73,20 @@ def compute_oscilloscope_spectrum(
     if last_paired > 1:
         mag[1:last_paired] *= 2.0
 
-    freq_axis = np.fft.rfftfreq(n, d=1.0 / fs)
+    freq_axis = _rfft_freq_axis(n, fs)
     mag_dbfs = 20.0 * np.log10(np.maximum(mag, 1e-6))
 
     peak_frequency = float("nan")
     peak_bin_frequency = float("nan")
     peak_dbfs = float("nan")
-    spectral_centroid_hz = float("nan")
 
-    if n > 1 and np.any(arr != arr[0]):
+    if detect_peak and n > 1 and np.any(arr != arr[0]):
         k = 1 + int(np.argmax(mag[1:]))
         peak_bin_frequency = float(freq_axis[k])
         peak_frequency = peak_bin_frequency
         peak_dbfs = float(mag_dbfs[k])
 
-        # Interpolação parabólica em dB para precisão sub-bin (~10x melhor)
+        # Interpolação parabólica em dB para precisão sub-bin
         if 1 < k < mag.size - 1:
             alpha = float(mag_dbfs[k - 1])
             beta = float(mag_dbfs[k])
@@ -88,10 +98,6 @@ def compute_oscilloscope_spectrum(
                     peak_frequency = (k + delta) * (fs / n)
                     peak_dbfs = beta - 0.25 * (alpha - gamma) * delta
 
-        mag_sum = float(np.sum(mag[1:]))
-        if mag_sum > 1e-12:
-            spectral_centroid_hz = float(np.sum(freq_axis[1:] * mag[1:]) / mag_sum)
-
     return SpectrumResult(
         freq_axis=freq_axis,
         mag_lin=mag,
@@ -99,5 +105,4 @@ def compute_oscilloscope_spectrum(
         peak_frequency=peak_frequency,
         peak_bin_frequency=peak_bin_frequency,
         peak_dbfs=peak_dbfs,
-        spectral_centroid_hz=spectral_centroid_hz,
     )
