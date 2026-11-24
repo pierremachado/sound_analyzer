@@ -32,7 +32,9 @@ from src.audio import (
 )
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
 from src.spectral import (
+    RollingStftBuffer,
     compute_oscilloscope_spectrum,
+    compute_stft_spectrogram,
     estimate_chord_notes,
     estimate_harmonic_pitch,
     identify_chord_name,
@@ -846,6 +848,124 @@ def test_responsive_layout_and_telemetry_toggle() -> None:
     app.processEvents()
 
 
+def test_stft_spectrogram_and_rolling_buffer() -> None:
+    """Verifica STFT tempo-frequência em sinal variável e buffer deslizante ao vivo."""
+    fs = 44100.0
+    n_half = 22050  # 0.5 s cada segmento
+    t1 = np.arange(n_half, dtype=np.float64) / fs
+    t2 = np.arange(n_half, dtype=np.float64) / fs
+    sig = np.concatenate([
+        0.5 * np.sin(2.0 * np.pi * 440.0 * t1),
+        0.5 * np.sin(2.0 * np.pi * 1320.0 * t2),
+    ])
+
+    stft = compute_stft_spectrogram(sig, fs, n_fft=2048, hop_size=512)
+    assert stft.n_frames > 40
+    assert stft.n_bins == 1025
+    assert stft.mag_dbfs.shape == (stft.n_bins, stft.n_frames)
+
+    # Primeiro quarto (~0.25 s) deve ter pico em ~440 Hz (considerando scalloping loss <= 1.42 dB da Hann fora de bin)
+    col_early = stft.n_frames // 4
+    f_early = float(stft.freq_axis[1 + int(np.argmax(stft.mag_dbfs[1:, col_early]))])
+    db_early = float(np.max(stft.mag_dbfs[1:, col_early]))
+    assert abs(f_early - 440.0) < 25.0, f"Esperado ~440 Hz, obtido {f_early}"
+    assert -7.6 <= db_early <= -5.8, f"Esperado ~-6 a -7.4 dBFS (Hann fora de bin), obtido {db_early}"
+
+    # Senoide exata em bin (fs=8192, n_fft=512 -> bin 32 = 512 Hz) com amp 1.0 deve atingir 0 dBFS
+    idx_ex = np.arange(2048, dtype=np.float64)
+    stft_ex = compute_stft_spectrogram(np.sin(2.0 * np.pi * 32.0 * idx_ex / 512.0), 8192.0, n_fft=512, hop_size=256)
+    assert abs(float(stft_ex.mag_dbfs[32, 1])) < 0.02
+
+    # Último quarto (~0.75 s) deve ter pico em ~1320 Hz
+    col_late = (3 * stft.n_frames) // 4
+    f_late = float(stft.freq_axis[1 + int(np.argmax(stft.mag_dbfs[1:, col_late]))])
+    assert abs(f_late - 1320.0) < 25.0, f"Esperado ~1320 Hz, obtido {f_late}"
+
+    # RollingStftBuffer: wrap circular e filtragem por janela temporal
+    buf = RollingStftBuffer(max_columns=16)
+    spec = compute_oscilloscope_spectrum(sig[:2048], fs)
+    for i in range(25):
+        buf.push(spec.freq_axis, spec.mag_dbfs, float(i) * 0.2, sample_rate=fs, n_fft=2048)
+    assert buf.count == 16
+    t_rel, freqs, mat = buf.get_snapshot(window_sec=1.0)
+    assert freqs.size == spec.freq_axis.size
+    assert mat.shape[0] == freqs.size and mat.shape[1] == t_rel.size
+    assert abs(float(t_rel[-1])) < 1e-9
+    assert float(t_rel[0]) >= -1.25
+
+
+def test_spectrogram_window_live_and_media_gui() -> None:
+    """Testa janela dedicada STFT nos modos Ao Vivo e Mídia (áudio/vídeo) com seek sincronizado."""
+    from PySide6.QtWidgets import QApplication
+    from sound_oscilloscope import SoundOscilloscopeWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = SoundOscilloscopeWindow(auto_start_audio=False, open_spectrogram=True)
+    try:
+        app.processEvents()
+        stft_win = win.spectrogram_window
+        assert stft_win.isVisible()
+        assert win.btn_spectrogram.isChecked()
+        assert not stft_win._is_media_mode
+
+        # Empurra quadros ao vivo e renderiza em linear e log + troca de paleta
+        fs = 44100.0
+        t = np.arange(4096, dtype=np.float64) / fs
+        for k in range(4):
+            freq = 440.0 + k * 220.0
+            win.process_frame(0.5 * np.sin(2.0 * np.pi * freq * t), force_full=True)
+        app.processEvents()
+        assert stft_win._live_buffer.count >= 4
+
+        stft_win.cmb_colormap.setCurrentText("Viridis")
+        stft_win.cmb_freq_mode.setCurrentIndex(4)  # Escala log
+        app.processEvents()
+        pix_live = stft_win.plot.grab()
+        assert not pix_live.isNull() and pix_live.width() > 0
+
+        # Modo Mídia: WAV com 440 Hz na 1ª metade e 880 Hz na 2ª metade
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "sweep_test.wav"
+            sr = 22050
+            half = sr  # 1.0 s cada
+            t_seg = np.arange(half, dtype=np.float64) / sr
+            pcm = np.concatenate([
+                0.6 * np.sin(2.0 * np.pi * 440.0 * t_seg),
+                0.6 * np.sin(2.0 * np.pi * 880.0 * t_seg),
+            ])
+            pcm16 = np.clip(np.round(pcm * 32767.0), -32768, 32767).astype("<i2")
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm16.tobytes())
+
+            win.open_audio_file(wav_path, auto_play=False, enable_audio_output=False)
+            app.processEvents()
+            assert stft_win._is_media_mode
+            assert stft_win._media_stft is not None and stft_win._media_stft.n_frames > 10
+
+            # Seek clicando/emitindo na janela STFT para t = 1.5 s (região de 880 Hz)
+            stft_win.seek_requested.emit(1.5)
+            app.processEvents()
+            assert abs(stft_win._playhead_sec - 1.5) < 0.05
+            assert win._spec is not None and abs(win._spec.peak_frequency - 880.0) < 5.0
+
+            # Alterna visualização temporal e renderiza
+            stft_win.cmb_time_view.setCurrentIndex(1)  # Seguir (10 s)
+            app.processEvents()
+            pix_media = stft_win.plot.grab()
+            assert not pix_media.isNull() and pix_media.width() > 0
+
+            # Voltar para modo ao vivo atualiza a janela STFT
+            win._exit_file_mode(restart_mic=False)
+            app.processEvents()
+            assert not stft_win._is_media_mode
+    finally:
+        win.close()
+        app.processEvents()
+
+
 def main() -> None:
     test_trigger_and_period_sine_440hz()
     test_period_complex_harmonic_tone()
@@ -857,6 +977,8 @@ def main() -> None:
     test_responsive_layout_and_telemetry_toggle()
     test_save_capture_and_gui_offscreen()
     test_audio_file_player_wav_mp3_and_gui()
+    test_stft_spectrogram_and_rolling_buffer()
+    test_spectrogram_window_live_and_media_gui()
     print("Todos os testes do Sound Analyzer passaram com sucesso!")
 
 

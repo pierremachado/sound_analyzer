@@ -15,6 +15,11 @@ Projeto portado e adaptado de `pbl2-pds/tools/octave/uart_oscilloscope.m` e suas
   - **Detecção Opcional de Acordes / Polifonia** (`estimate_chord_notes`): identifica notas individuais simultâneas com oitava e nome do acorde (ex.: `C4 + E4 + G4 (C)`), ocultando automaticamente a marcação monofônica no espectro enquanto ativa.
   - **Perfis de Desempenho Modulares (`Modo: Completo | Leve (Laptop) | Só FFT`)**: pipeline sob demanda (`src/analysis/pipeline.py`) que pula análises pesadas desativadas (pitch harmônico, acordes, ACF e até forma de onda), reduz bloco FFT para `2048 am.` e taxa de atualização para `20 FPS` com *antialiasing* desligado — ideal para laptops modestos.
   - **Peak Hold** (envelope de picos) com botão de reset.
+- **Janela de Espectrograma STFT (Tempo × Frequência × dBFS)**:
+  - Aberta pelo botão `Espectrograma (STFT)`, menu de contexto (botão direito) ou pela flag `--spectrogram` (`--stft`).
+  - **Modo Ao Vivo (Microfone / Monitor do Sistema)**: espectrograma deslizante em tempo real com histórico configurável (`5 s`, `10 s`, `20 s`, `30 s`).
+  - **Modo Áudio e Vídeo**: calcula o espectrograma STFT da faixa completa (ou janela móvel `Seguir`), com **cursor sincronizado (playhead)** e **clique/arraste para navegar (seek)** diretamente sobre o espectrograma.
+  - Controles dedicados de **Janela STFT (`512`–`4096`)**, **Faixa Linear ou Log (`20 Hz–20 kHz`)**, **Paleta de Cores (`Inferno`, `Viridis`, `Magma`, `Ciano`, `Cinza`)**, **Piso dB**, **Fixar no Topo**, mira de inspeção `(t, f, dBFS)` e exportação em PNG.
 - **Telemetria de Áudio**:
   - **Nota Musical via Harmônicas** (`estimate_harmonic_pitch`) com desvio em *cents* (`A4 = 440 Hz`) e marcação visual dos harmônicos no espectro — identifica corretamente notas graves mesmo quando o pico FFT dominante cai no 2º, 3º ou 4º harmônico (ou quando a fundamental está atenuada).
   - **Notas de Acorde** (`ACORDE (NOTAS)`) quando o modo polifônico opcional está ativo.
@@ -40,9 +45,11 @@ python3 sound_oscilloscope.py --lite
 python3 sound_oscilloscope.py --fft-only
 # Personalizar bloco FFT e FPS:
 python3 sound_oscilloscope.py --lite --fft-size 2048 --fps 15
-# Ou abrir diretamente um arquivo de áudio/vídeo no modo player:
-python3 sound_oscilloscope.py /caminho/para/musica.mp3
-python3 sound_oscilloscope.py /caminho/para/video.mp4
+# Abrir já com a janela de Espectrograma STFT aberta:
+python3 sound_oscilloscope.py --spectrogram
+# Ou abrir diretamente um arquivo de áudio/vídeo no modo player (com ou sem --spectrogram):
+python3 sound_oscilloscope.py /caminho/para/musica.mp3 --spectrogram
+python3 sound_oscilloscope.py /caminho/para/video.mp4 --spectrogram
 ```
 
 ### Captura Rápida via Terminal (equivalente ao `uart_capture.m`)

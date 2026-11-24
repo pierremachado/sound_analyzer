@@ -87,6 +87,7 @@ from src.ui import (
     FlowLayout,
     LayoutTier,
     PlotDockWidget,
+    SpectrogramWindow,
     SpectrumPlotWidget,
     VideoDockWidget,
     WaveformPlotWidget,
@@ -138,6 +139,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         auto_start_audio: bool = True,
         profile: str = "smooth",
         fps: Optional[int] = None,
+        open_spectrogram: bool = False,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Sound Analyzer — Osciloscópio Digital & Analisador FFT em Tempo Real")
@@ -206,6 +208,12 @@ class SoundOscilloscopeWindow(QMainWindow):
                 background-color: #1E293B;
                 color: #F8FAFC;
                 border-color: #0F172A;
+                font-weight: 600;
+            }
+            QPushButton#btnSpectrogram:checked {
+                background-color: #5B21B6;
+                color: #FFFFFF;
+                border-color: #4C1D95;
                 font-weight: 600;
             }
             QFrame#playerBar {
@@ -295,6 +303,16 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._layout_tier: Optional[LayoutTier] = None
         self._telemetry_single_col: Optional[bool] = None
         self._plots_orientation: Qt.Orientation = Qt.Orientation.Vertical
+        self._spectrogram_media_dirty = False
+        self._spectrogram_synced_once = False
+
+        self.spectrogram_window = SpectrogramWindow(
+            self,
+            sample_rate=self.sample_rate,
+            output_dir=OUTPUT_DIR,
+        )
+        self.spectrogram_window.seek_requested.connect(self._on_spectrogram_seek)
+        self.spectrogram_window.visibility_changed.connect(self._on_spectrogram_visibility_changed)
 
         self._timer = QTimer(self)
         self._timer.setInterval(UI_REFRESH_MS)
@@ -307,6 +325,9 @@ class SoundOscilloscopeWindow(QMainWindow):
         if auto_start_audio:
             self._start_selected_source()
             self._timer.start()
+
+        if open_spectrogram:
+            self.btn_spectrogram.setChecked(True)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -451,6 +472,16 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.btn_reset_peak = QPushButton("Zerar Pico")
         self.btn_reset_peak.clicked.connect(self._reset_peak_hold)
 
+        self.btn_spectrogram = QPushButton("Espectrograma (STFT)")
+        self.btn_spectrogram.setObjectName("btnSpectrogram")
+        self.btn_spectrogram.setCheckable(True)
+        self.btn_spectrogram.setChecked(False)
+        self.btn_spectrogram.setToolTip(
+            "Abre a janela dedicada de Espectrograma STFT (tempo x frequência) sincronizada "
+            "com microfone, áudio ou vídeo"
+        )
+        self.btn_spectrogram.toggled.connect(self._on_spectrogram_toggled)
+
         self.btn_toggle_telemetry = QPushButton("Telemetria")
         self.btn_toggle_telemetry.setObjectName("btnTelemetry")
         self.btn_toggle_telemetry.setCheckable(True)
@@ -464,6 +495,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._trailing_opts_group = make_control_group(
             self.chk_peak_hold,
             self.btn_reset_peak,
+            self.btn_spectrogram,
             self.btn_toggle_telemetry,
             spacing=8,
         )
@@ -923,6 +955,7 @@ class SoundOscilloscopeWindow(QMainWindow):
                 self.chk_show_note.setText("Nota")
                 self.chk_detect_chords.setText("Acordes")
                 self.btn_reset_peak.setText("Zerar")
+                self.btn_spectrogram.setText("STFT")
                 self.lbl_win.setText("Zoom:")
                 self.lbl_pan.setText("Pan:")
             elif tier == LayoutTier.MEDIUM:
@@ -936,6 +969,7 @@ class SoundOscilloscopeWindow(QMainWindow):
                 self.chk_show_note.setText("Mostrar Nota")
                 self.chk_detect_chords.setText("Acordes (Polifônico)")
                 self.btn_reset_peak.setText("Zerar Pico")
+                self.btn_spectrogram.setText("STFT")
                 self.lbl_win.setText("Janela (Zoom):")
                 self.lbl_pan.setText("Pan/Scroll:")
             else:
@@ -949,6 +983,7 @@ class SoundOscilloscopeWindow(QMainWindow):
                 self.chk_show_note.setText("Mostrar Nota")
                 self.chk_detect_chords.setText("Detectar Acordes (Polifônico)")
                 self.btn_reset_peak.setText("Zerar Pico")
+                self.btn_spectrogram.setText("Espectrograma (STFT)")
                 self.lbl_win.setText("Janela (Zoom):")
                 self.lbl_pan.setText("Pan/Scroll:")
 
@@ -1078,6 +1113,12 @@ class SoundOscilloscopeWindow(QMainWindow):
         )
         act_orient.triggered.connect(self.toggle_plots_orientation)
         menu.addAction(act_orient)
+
+        act_stft = QAction("Janela Espectrograma (STFT)", menu)
+        act_stft.setCheckable(True)
+        act_stft.setChecked(self.btn_spectrogram.isChecked())
+        act_stft.toggled.connect(self.btn_spectrogram.setChecked)
+        menu.addAction(act_stft)
 
         act_tel = QAction("Painel de Telemetria", menu)
         act_tel.setCheckable(True)
@@ -1359,6 +1400,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.lbl_time.setText(
             f"{format_timestamp(cur_sec)} / {format_timestamp(self._loaded_audio.duration_sec)}"
         )
+        if self.spectrogram_window.isVisible():
+            self.spectrogram_window.set_playhead_sec(cur_sec)
         if not self._is_scrubbing:
             slider_val = int(round((min(sample_idx, n_frames) / n_frames) * self.sld_seek.maximum()))
             self.sld_seek.blockSignals(True)
@@ -1468,6 +1511,12 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._update_player_time_ui(0)
         self.process_frame(init_win)
 
+        if self.spectrogram_window.isVisible():
+            self._spectrogram_media_dirty = False
+            self.spectrogram_window.set_media_audio(audio, current_sec=0.0)
+        else:
+            self._spectrogram_media_dirty = True
+
         if auto_play:
             self._media_play()
         elif self._using_video_clock and self._media_player is not None:
@@ -1494,6 +1543,10 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._peak_hold_dbfs = None
         self._last_player_sample = -1
         self._is_scrubbing = False
+        self._spectrogram_media_dirty = False
+        self.spectrogram_window.set_live_mode(
+            self._current_live_source_label(), self._mic_sample_rate
+        )
 
         if restart_mic:
             self.btn_pause.blockSignals(True)
@@ -1540,6 +1593,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.lbl_time.setText(
             f"{format_timestamp(cur_sec)} / {format_timestamp(self._loaded_audio.duration_sec)}"
         )
+        if self.spectrogram_window.isVisible():
+            self.spectrogram_window.set_playhead_sec(cur_sec)
         # Atualiza o frame do miniplayer de vídeo com leve throttle durante o arraste
         if self._using_video_clock and self._media_player is not None:
             now = time.monotonic()
@@ -1625,6 +1680,7 @@ class SoundOscilloscopeWindow(QMainWindow):
             self._active_chunk_size = chunk_sz
             self._last_frame_counter = -1
             self._peak_hold_dbfs = None
+            self.spectrogram_window.set_live_mode(src.label, self.sample_rate)
         except Exception as exc:
             self.stream = None
             self.txt_left.setText(f"Erro ao abrir entrada de áudio:\n{exc}")
@@ -1813,6 +1869,52 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._redraw_current_frame()
         self._update_telemetry()
 
+    def _current_live_source_label(self) -> str:
+        if self.stream is not None:
+            return self.stream.source.label
+        return self.cmb_source.currentText() or "Entrada ao Vivo"
+
+    def _on_spectrogram_toggled(self, checked: bool) -> None:
+        if checked:
+            if not self._spectrogram_synced_once:
+                self._spectrogram_synced_once = True
+                self.spectrogram_window.sync_freq_mode(self.cmb_fft_mode.currentIndex())
+            if self._loaded_audio is not None:
+                cur_sec = self._current_media_sec()
+                if self._spectrogram_media_dirty or not self.spectrogram_window._is_media_mode:
+                    self._spectrogram_media_dirty = False
+                    self.spectrogram_window.set_media_audio(self._loaded_audio, current_sec=cur_sec)
+                else:
+                    self.spectrogram_window.set_playhead_sec(cur_sec)
+            else:
+                self.spectrogram_window.set_live_mode(
+                    self._current_live_source_label(), self.sample_rate
+                )
+            self.spectrogram_window.show()
+            self.spectrogram_window.raise_()
+            self.spectrogram_window.activateWindow()
+        else:
+            if self.spectrogram_window.isVisible():
+                self.spectrogram_window.hide()
+
+    def _on_spectrogram_visibility_changed(self, visible: bool) -> None:
+        if self.btn_spectrogram.isChecked() != visible:
+            self.btn_spectrogram.blockSignals(True)
+            self.btn_spectrogram.setChecked(visible)
+            self.btn_spectrogram.blockSignals(False)
+
+    def _on_spectrogram_seek(self, target_sec: float) -> None:
+        if self._loaded_audio is None:
+            return
+        clamped_sec = max(0.0, min(float(target_sec), self._loaded_audio.duration_sec))
+        target_sample = int(round(clamped_sec * self._loaded_audio.sample_rate))
+        target_sample = max(0, min(target_sample, max(0, self._loaded_audio.n_frames - 1)))
+        self._media_seek_sample(target_sample)
+        self._update_player_time_ui(target_sample)
+        win = self._loaded_audio.get_mono_window(target_sample, self.fft_size)
+        self._last_player_sample = target_sample
+        self.process_frame(win)
+
     def _on_peak_hold_toggled(self, checked: bool) -> None:
         if not checked:
             self._peak_hold_dbfs = None
@@ -1915,6 +2017,12 @@ class SoundOscilloscopeWindow(QMainWindow):
                 self._peak_hold_dbfs = np.maximum(self._peak_hold_dbfs, self._spec.mag_dbfs)
 
         self._redraw_current_frame()
+        if self._loaded_audio is None and self.spectrogram_window.isVisible():
+            self.spectrogram_window.push_live_samples(
+                res.samples,
+                self.sample_rate,
+                precomputed_spec=res.spectrum,
+            )
         if run_slow:
             self._update_telemetry()
 
@@ -2173,6 +2281,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._timer.stop()
         self._stop_stream()
         self._close_player()
+        if self.spectrogram_window.isVisible():
+            self.spectrogram_window.hide()
         for dock in (self.video_dock, self.wave_dock, self.fft_dock):
             if dock.isFloating():
                 dock.setVisible(False)
@@ -2221,6 +2331,13 @@ def main() -> None:
         default=None,
         help="Sobrepõe a taxa alvo de atualização da interface em FPS (5 a 240, ex.: 30, 60, 120, 144).",
     )
+    parser.add_argument(
+        "--spectrogram",
+        "--stft",
+        dest="spectrogram",
+        action="store_true",
+        help="Abre automaticamente a janela de Espectrograma STFT (tempo x frequência) ao iniciar.",
+    )
     args, qt_args = parser.parse_known_args()
 
     profile_key = "fft_only" if args.fft_only else ("lite" if args.lite else args.profile.replace("-", "_"))
@@ -2237,6 +2354,7 @@ def main() -> None:
         auto_start_audio=(args.media_file is None),
         profile=profile_key,
         fps=args.fps,
+        open_spectrogram=args.spectrogram,
     )
     if args.media_file:
         try:
