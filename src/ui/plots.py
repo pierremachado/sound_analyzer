@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Optional
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -57,7 +57,7 @@ class WaveformPlotWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(220, 140)
+        self.setMinimumSize(0, 0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._t_ms = np.zeros(2, dtype=np.float64)
@@ -73,6 +73,9 @@ class WaveformPlotWidget(QWidget):
         self._bg_cache: Optional[QPixmap] = None
         self._bg_cache_key: Optional[tuple] = None
         self._cached_plot_rect = QRectF()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(480, 260)
 
     def set_antialiasing(self, enabled: bool) -> None:
         self._antialiasing = bool(enabled)
@@ -242,6 +245,12 @@ class WaveformPlotWidget(QWidget):
         h = self.height()
         if w <= 2 or h <= 2:
             return
+        if w < 44 or h < 44:
+            p = QPainter(self)
+            p.fillRect(0, 0, w, h, QColor("#FFFFFF"))
+            p.setPen(QPen(QColor("#D0D7E2"), 1.0))
+            p.drawRect(0, 0, w - 1, h - 1)
+            return
         dpr = float(self.devicePixelRatioF())
         plot_rect = self._ensure_background_cache(w, h, dpr)
 
@@ -333,7 +342,7 @@ class SpectrumPlotWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(220, 150)
+        self.setMinimumSize(0, 0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._freqs = np.array([0.0, 1.0], dtype=np.float64)
@@ -360,6 +369,9 @@ class SpectrumPlotWidget(QWidget):
         self._bg_cache: Optional[QPixmap] = None
         self._bg_cache_key: Optional[tuple] = None
         self._cached_plot_rect = QRectF()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(480, 260)
 
     def set_antialiasing(self, enabled: bool) -> None:
         self._antialiasing = bool(enabled)
@@ -559,6 +571,12 @@ class SpectrumPlotWidget(QWidget):
         w = self.width()
         h = self.height()
         if w <= 2 or h <= 2:
+            return
+        if w < 44 or h < 44:
+            p = QPainter(self)
+            p.fillRect(0, 0, w, h, QColor("#FFFFFF"))
+            p.setPen(QPen(QColor("#D0D7E2"), 1.0))
+            p.drawRect(0, 0, w - 1, h - 1)
             return
         dpr = float(self.devicePixelRatioF())
         plot_rect = self._ensure_background_cache(w, h, dpr)

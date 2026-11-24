@@ -20,10 +20,10 @@ from pathlib import Path
 import signal
 import sys
 import time
-from typing import Optional
+from typing import Callable, Optional
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont, QResizeEvent
+from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -110,6 +111,21 @@ FFT_VIEW_MODES: list[tuple[str, float, float, bool]] = [
     ("0 - Nyquist (22.05 kHz)", 0.0, DEFAULT_SAMPLE_RATE / 2.0, False),
     ("Log (20 Hz - 20 kHz)", 20.0, 20000.0, True),
 ]
+
+
+class _PlotsHostMainWindow(QMainWindow):
+    """Sub-janela hospedeira dos docks com menu de contexto customizado e funcional."""
+
+    def __init__(
+        self,
+        menu_builder: Callable[[], QMenu],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._menu_builder = menu_builder
+
+    def createPopupMenu(self) -> QMenu:  # noqa: N802
+        return self._menu_builder()
 
 
 class SoundOscilloscopeWindow(QMainWindow):
@@ -547,7 +563,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.root_layout.addWidget(self.player_bar)
 
         # --- 2. ÁREA DOS GRÁFICOS (DOCKS ARRASTÁVEIS + PiP PARA ONDA, FFT E VÍDEO) ---
-        self.plots_host = QMainWindow()
+        self.plots_host = _PlotsHostMainWindow(self._create_plots_context_menu, self)
         self.plots_host.setWindowFlags(Qt.WindowType.Widget)
         self.plots_host.setDockNestingEnabled(True)
         self.plots_host.setStyleSheet(
@@ -576,6 +592,15 @@ class SoundOscilloscopeWindow(QMainWindow):
         )
         self.wave_dock.layout_toggle_requested.connect(self.toggle_plots_orientation)
         self.fft_dock.layout_toggle_requested.connect(self.toggle_plots_orientation)
+        self.wave_dock.toggleViewAction().triggered.connect(self._on_wave_dock_toggled)
+        self.fft_dock.toggleViewAction().triggered.connect(self._on_fft_dock_toggled)
+
+        # Permite abrir o mesmo menu clicando com botão direito nos gráficos ou na área dos docks
+        for w_ctx in (self.wave_plot, self.fft_plot):
+            w_ctx.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            w_ctx.customContextMenuRequested.connect(
+                lambda pos, src=w_ctx: self._show_plots_context_menu(src.mapToGlobal(pos))
+            )
 
         # Padrão em todos os tamanhos: Forma de Onda em cima + Espectro FFT embaixo
         self.plots_host.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.wave_dock)
@@ -814,10 +839,21 @@ class SoundOscilloscopeWindow(QMainWindow):
             self._player_row_2.setVisible(True)
             self._player_row_3.setVisible(True)
 
+    def _is_waveform_active(self) -> bool:
+        """Retorna True se a forma de onda está visível e não colapsada pelo usuário."""
+        if self.wave_dock.isHidden():
+            return False
+        if self.wave_dock.isVisible() and (
+            self.wave_plot.width() < 16 or self.wave_plot.height() < 16
+        ):
+            return False
+        return True
+
     def _sync_zoom_pan_visibility(self) -> None:
         """Oculta sliders de Zoom/Pan quando a forma de onda está oculta em larguras compactas."""
         tier = self._layout_tier or classify_layout_tier(self.width())
-        hide_disabled = (not self._profile.show_waveform) and tier in (
+        wave_hidden = self.wave_dock.isHidden()
+        hide_disabled = wave_hidden and tier in (
             LayoutTier.COMPACT,
             LayoutTier.MEDIUM,
         )
@@ -1015,6 +1051,77 @@ class SoundOscilloscopeWindow(QMainWindow):
     def _update_fft_dock_title(self, is_log: bool) -> None:
         scale_tag = "Escala Log" if is_log else "Escala Linear"
         self.fft_dock.set_header_title(f"Espectro de Magnitude FFT (dBFS · {scale_tag})")
+
+    def _create_plots_context_menu(self) -> QMenu:
+        """Cria o menu de contexto (botão direito) para ocultar/reexibir gráficos e painéis."""
+        menu = QMenu(self.plots_host)
+
+        act_fft = self.fft_dock.toggleViewAction()
+        act_wave = self.wave_dock.toggleViewAction()
+        menu.addAction(act_fft)
+        menu.addAction(act_wave)
+
+        has_vid = self._loaded_audio is not None and self._loaded_audio.has_video
+        if has_vid:
+            act_video = QAction("Miniplayer de Vídeo", menu)
+            act_video.setCheckable(True)
+            act_video.setChecked(self.chk_show_video.isChecked())
+            act_video.toggled.connect(self.chk_show_video.setChecked)
+            menu.addAction(act_video)
+
+        menu.addSeparator()
+
+        is_vert = self._plots_orientation == Qt.Orientation.Vertical
+        act_orient = QAction(
+            "Organizar Lado a Lado (Horizontal)" if is_vert else "Organizar Empilhados (Vertical)",
+            menu,
+        )
+        act_orient.triggered.connect(self.toggle_plots_orientation)
+        menu.addAction(act_orient)
+
+        act_tel = QAction("Painel de Telemetria", menu)
+        act_tel.setCheckable(True)
+        act_tel.setChecked(self.btn_toggle_telemetry.isChecked())
+        act_tel.toggled.connect(self.btn_toggle_telemetry.setChecked)
+        menu.addAction(act_tel)
+
+        return menu
+
+    def _show_plots_context_menu(self, global_pos) -> None:
+        menu = self._create_plots_context_menu()
+        menu.exec(global_pos)
+
+    def _ensure_visible_plots_sized(self) -> None:
+        """Se um gráfico foi reexibido após ter sido colapsado a 0 px, restaura proporção útil."""
+        if self.wave_dock.isHidden() or self.fft_dock.isHidden():
+            return
+        if self.wave_dock.isFloating() or self.fft_dock.isFloating():
+            return
+        orient = self._plots_orientation
+        if orient == Qt.Orientation.Vertical:
+            if self.wave_plot.height() < 48 or self.fft_plot.height() < 48:
+                self.plots_host.resizeDocks([self.wave_dock, self.fft_dock], [460, 540], orient)
+        else:
+            if self.wave_plot.width() < 64 or self.fft_plot.width() < 64:
+                self.plots_host.resizeDocks([self.wave_dock, self.fft_dock], [540, 460], orient)
+
+    def _on_wave_dock_toggled(self, visible: bool) -> None:
+        vis = bool(visible)
+        self.wave_plot.setVisible(vis)
+        self.sld_win.setEnabled(vis)
+        self.sld_pan.setEnabled(vis)
+        self._sync_zoom_pan_visibility()
+        if vis:
+            QTimer.singleShot(0, self._ensure_visible_plots_sized)
+        if self._samples is not None and self._samples.size > 0:
+            self.process_frame(self._samples, force_full=True)
+
+    def _on_fft_dock_toggled(self, visible: bool) -> None:
+        vis = bool(visible)
+        self.fft_plot.setVisible(vis)
+        if vis:
+            QTimer.singleShot(0, self._ensure_visible_plots_sized)
+            self._redraw_current_frame()
 
     def _populate_sources(self) -> None:
         self.cmb_source.blockSignals(True)
@@ -1589,11 +1696,15 @@ class SoundOscilloscopeWindow(QMainWindow):
 
         self.wave_plot.set_antialiasing(prof.antialiasing)
         self.fft_plot.set_antialiasing(prof.antialiasing)
+        self.fft_dock.setVisible(True)
+        self.fft_plot.setVisible(True)
         self.wave_dock.setVisible(prof.show_waveform)
         self.wave_plot.setVisible(prof.show_waveform)
         self.sld_win.setEnabled(prof.show_waveform)
         self.sld_pan.setEnabled(prof.show_waveform)
         self._sync_zoom_pan_visibility()
+        if prof.show_waveform:
+            QTimer.singleShot(0, self._ensure_visible_plots_sized)
 
         self.chk_show_peak.blockSignals(True)
         self.chk_show_peak.setChecked(prof.show_peak_by_default)
@@ -1654,9 +1765,10 @@ class SoundOscilloscopeWindow(QMainWindow):
         pitch_needed = self._profile.always_compute_pitch or (
             (not chord_active) and self.chk_show_note.isChecked()
         )
+        wave_active = self._is_waveform_active()
         return AnalysisConfig(
-            enable_waveform=self._profile.show_waveform,
-            enable_acf=self._profile.show_waveform and self._profile.enable_acf,
+            enable_waveform=wave_active,
+            enable_acf=wave_active and self._profile.enable_acf,
             enable_pitch=run_slow and pitch_needed,
             enable_chords=run_slow and chord_active,
             enable_metrics=True,
@@ -1810,7 +1922,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         if self._samples is None or self._spec is None:
             return
 
-        if self._profile.show_waveform and self._trig is not None and self._per is not None:
+        if self._is_waveform_active() and self._trig is not None and self._per is not None:
             valid_len = max(2, self._per.y_plot.size)
             win_len = max(64, min(self.sld_win.value(), valid_len))
             max_pan = max(0, valid_len - win_len)

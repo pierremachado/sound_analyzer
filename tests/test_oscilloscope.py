@@ -787,6 +787,38 @@ def test_responsive_layout_and_telemetry_toggle() -> None:
     app.processEvents()
     assert not win.fft_dock.isFloating()
 
+    # Colapso total da forma de onda arrastando o separador até o topo (0 px) no modo Fluido/Completo
+    win.plots_host.resizeDocks([win.wave_dock, win.fft_dock], [1, 899], Qt.Orientation.Vertical)
+    app.processEvents()
+    assert win.wave_plot.height() == 0
+    assert not win._is_waveform_active()
+    win.process_frame(sig, force_full=True)
+    assert win._trig is None  # economiza DSP enquanto colapsado
+
+    # Menu de contexto (botão direito) funcional para ocultar e reexibir gráficos
+    ctx_menu = win.plots_host.createPopupMenu()
+    act_wave = win.wave_dock.toggleViewAction()
+    act_fft = win.fft_dock.toggleViewAction()
+    assert act_wave in ctx_menu.actions() and act_wave.isEnabled()
+    assert act_fft in ctx_menu.actions() and act_fft.isEnabled()
+
+    # Desmarcar Forma de Onda pelo menu oculta o dock e desabilita sliders de Zoom/Pan
+    act_wave.trigger()
+    app.processEvents()
+    assert win.wave_dock.isHidden()
+    assert not win.sld_win.isEnabled()
+
+    # Remarcar Forma de Onda reexibe o dock e restaura altura útil (mesmo após colapso a 0 px)
+    act_wave.trigger()
+    app.processEvents()
+    app.processEvents()
+    win._ensure_visible_plots_sized()
+    app.processEvents()
+    assert not win.wave_dock.isHidden()
+    assert win.wave_plot.height() >= 48
+    assert win.sld_win.isEnabled()
+    assert win._is_waveform_active()
+
     # Perfil Turbo (120 FPS) e Completo (30 FPS)
     win.apply_profile("turbo")
     assert win._effective_fps() == 120

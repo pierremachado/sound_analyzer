@@ -38,10 +38,12 @@ class PlotDockWidget(QDockWidget):
     ) -> None:
         super().__init__(title, parent)
         self.setObjectName(object_name)
+        self.setMinimumSize(0, 0)
         self.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
         self.setFeatures(
             QDockWidget.DockWidgetFeature.DockWidgetMovable
             | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+            | QDockWidget.DockWidgetFeature.DockWidgetClosable
         )
 
         self._updating_flags = False
