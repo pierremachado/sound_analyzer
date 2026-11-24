@@ -671,7 +671,7 @@ def test_modular_pipeline_and_lite_profiles() -> None:
 
 
 def test_responsive_layout_and_telemetry_toggle() -> None:
-    """Layout responsivo deve adaptar barras, splitter e telemetria para 25%, 50%, 75% e 100%."""
+    """Layout responsivo, gráficos dockáveis (empilhados por padrão + PiP) e perfis 30/60/120 FPS."""
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import Qt
@@ -684,12 +684,22 @@ def test_responsive_layout_and_telemetry_toggle() -> None:
     assert classify_layout_tier(1280) == LayoutTier.WIDE
     assert classify_layout_tier(1920) == LayoutTier.FULL
 
-    app = QApplication.instance() or QApplication([])
-    win = SoundOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False, profile="full")
+    assert PERFORMANCE_PROFILES["smooth"].fps == 60
+    assert PERFORMANCE_PROFILES["smooth"].chunk_size == 512
+    assert PERFORMANCE_PROFILES["turbo"].fps == 120
+    assert PERFORMANCE_PROFILES["turbo"].chunk_size == 256
+    assert PERFORMANCE_PROFILES["full"].fps == 30
 
-    # Telemetria oculta por padrão, ativável sob demanda
+    app = QApplication.instance() or QApplication([])
+    win = SoundOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False)
+
+    # Perfil padrão: Fluido (60 FPS) + telemetria oculta por padrão + gráficos empilhados
+    assert win._profile.key == "smooth"
+    assert win._effective_fps() == 60
+    assert win._effective_chunk_size() == 512
     assert not win.btn_toggle_telemetry.isChecked()
     assert win.telemetry_panel.isHidden()
+    assert win._plots_orientation == Qt.Orientation.Vertical
 
     fs = 44100.0
     t = np.arange(4096, dtype=np.float64) / fs
@@ -710,21 +720,23 @@ def test_responsive_layout_and_telemetry_toggle() -> None:
                 )
 
     scenarios = [
-        (480, 960, LayoutTier.COMPACT, Qt.Orientation.Vertical, QBoxLayout.Direction.TopToBottom, QBoxLayout.Direction.TopToBottom),
-        (960, 1000, LayoutTier.MEDIUM, Qt.Orientation.Vertical, QBoxLayout.Direction.TopToBottom, QBoxLayout.Direction.LeftToRight),
-        (1440, 1000, LayoutTier.FULL, Qt.Orientation.Horizontal, QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.LeftToRight),
-        (1200, 900, LayoutTier.WIDE, Qt.Orientation.Horizontal, QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.LeftToRight),
+        (480, 960, LayoutTier.COMPACT, QBoxLayout.Direction.TopToBottom, QBoxLayout.Direction.TopToBottom),
+        (960, 1000, LayoutTier.MEDIUM, QBoxLayout.Direction.TopToBottom, QBoxLayout.Direction.LeftToRight),
+        (1200, 900, LayoutTier.WIDE, QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.LeftToRight),
+        (1440, 1000, LayoutTier.FULL, QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.LeftToRight),
     ]
 
-    for w, h, expected_tier, expected_split, expected_bar_dir, expected_tel_dir in scenarios:
+    for w, h, expected_tier, expected_bar_dir, expected_tel_dir in scenarios:
         win.resize(w, h)
         app.processEvents()
         app.processEvents()
 
         assert win._layout_tier == expected_tier
-        assert win.main_splitter.orientation() == expected_split
         assert win.top_bar_layout.direction() == expected_bar_dir
         assert win.bottom_layout.direction() == expected_bar_dir
+
+        # Por padrão, Forma de Onda permanece acima do Espectro FFT em todos os tamanhos
+        assert win.wave_dock.geometry().top() < win.fft_dock.geometry().top()
 
         # Verifica zero sobreposição e limites dentro da janela em cada barra
         assert_no_sibling_overlap([win.lbl_src, win.cmb_source, win.btn_refresh_src, win.btn_open_file])
@@ -753,16 +765,50 @@ def test_responsive_layout_and_telemetry_toggle() -> None:
         assert win.telemetry_panel.isHidden()
         assert not win.btn_toggle_telemetry.isChecked()
 
-    # Em modo compacto + Só FFT, sliders desabilitados de Zoom/Pan são ocultados
+    # Alternância em 1 clique para Lado a Lado (ultrawide) e retorno para Empilhado
+    win.resize(1440, 900)
+    app.processEvents()
+    win.fft_dock.btn_toggle_layout.click()
+    app.processEvents()
+    assert win._plots_orientation == Qt.Orientation.Horizontal
+    assert win.wave_dock.geometry().left() < win.fft_dock.geometry().left()
+
+    win.wave_dock.btn_toggle_layout.click()
+    app.processEvents()
+    assert win._plots_orientation == Qt.Orientation.Vertical
+    assert win.wave_dock.geometry().top() < win.fft_dock.geometry().top()
+
+    # Modo PiP destacável nos gráficos e reacoplamento
+    win.fft_dock.btn_pip.click()
+    app.processEvents()
+    assert win.fft_dock.isFloating()
+    assert bool(win.fft_dock.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+    win.fft_dock.btn_pip.click()
+    app.processEvents()
+    assert not win.fft_dock.isFloating()
+
+    # Perfil Turbo (120 FPS) e Completo (30 FPS)
+    win.apply_profile("turbo")
+    assert win._effective_fps() == 120
+    assert win._effective_chunk_size() == 256
+    assert win._timer.interval() <= 9
+
+    win.apply_profile("full")
+    assert win._effective_fps() == 30
+    assert win._effective_chunk_size() == 1024
+
+    # Em modo compacto + Só FFT, sliders desabilitados de Zoom/Pan e dock da onda são ocultados
     win.resize(480, 960)
     app.processEvents()
     win.apply_profile("fft_only")
     app.processEvents()
     assert win.zoom_pan_container.isHidden()
+    assert win.wave_dock.isHidden()
 
-    win.apply_profile("full")
+    win.apply_profile("smooth")
     app.processEvents()
     assert not win.zoom_pan_container.isHidden()
+    assert not win.wave_dock.isHidden()
 
     win.close()
     app.processEvents()

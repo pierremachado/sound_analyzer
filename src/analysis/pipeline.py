@@ -51,14 +51,47 @@ class PerformanceProfile:
     show_note_by_default: bool
     antialiasing: bool
     slow_divider: int
+    chunk_size: int = 1024
 
 
 PERFORMANCE_PROFILES: dict[str, PerformanceProfile] = {
+    "smooth": PerformanceProfile(
+        key="smooth",
+        label="Fluido (60 FPS)",
+        fft_size=4096,
+        fps=60,
+        show_waveform=True,
+        enable_acf=True,
+        enable_pitch_by_default=True,
+        always_compute_pitch=True,
+        enable_chords_by_default=False,
+        show_peak_by_default=True,
+        show_note_by_default=True,
+        antialiasing=True,
+        slow_divider=4,
+        chunk_size=512,
+    ),
+    "turbo": PerformanceProfile(
+        key="turbo",
+        label="Turbo (120 FPS)",
+        fft_size=4096,
+        fps=120,
+        show_waveform=True,
+        enable_acf=True,
+        enable_pitch_by_default=True,
+        always_compute_pitch=True,
+        enable_chords_by_default=False,
+        show_peak_by_default=True,
+        show_note_by_default=True,
+        antialiasing=False,
+        slow_divider=8,
+        chunk_size=256,
+    ),
     "full": PerformanceProfile(
         key="full",
-        label="Completo",
+        label="Completo (30 FPS)",
         fft_size=4096,
-        fps=33,
+        fps=30,
         show_waveform=True,
         enable_acf=True,
         enable_pitch_by_default=True,
@@ -68,6 +101,7 @@ PERFORMANCE_PROFILES: dict[str, PerformanceProfile] = {
         show_note_by_default=True,
         antialiasing=True,
         slow_divider=2,
+        chunk_size=1024,
     ),
     "lite": PerformanceProfile(
         key="lite",
@@ -83,6 +117,7 @@ PERFORMANCE_PROFILES: dict[str, PerformanceProfile] = {
         show_note_by_default=False,
         antialiasing=False,
         slow_divider=3,
+        chunk_size=1024,
     ),
     "fft_only": PerformanceProfile(
         key="fft_only",
@@ -98,10 +133,11 @@ PERFORMANCE_PROFILES: dict[str, PerformanceProfile] = {
         show_note_by_default=False,
         antialiasing=False,
         slow_divider=3,
+        chunk_size=1024,
     ),
 }
 
-PROFILE_ORDER: tuple[str, ...] = ("full", "lite", "fft_only")
+PROFILE_ORDER: tuple[str, ...] = ("smooth", "turbo", "full", "lite", "fft_only")
 
 
 @dataclass

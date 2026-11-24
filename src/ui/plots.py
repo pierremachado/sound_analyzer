@@ -11,8 +11,8 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QPainter,
-    QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
 )
 from PySide6.QtWidgets import QSizePolicy, QWidget
@@ -57,7 +57,7 @@ class WaveformPlotWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(220, 150)
+        self.setMinimumSize(220, 140)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._t_ms = np.zeros(2, dtype=np.float64)
@@ -67,12 +67,23 @@ class WaveformPlotWidget(QWidget):
         self._trig_level = 0.0
         self._is_clipping = False
         self._antialiasing = True
+        self._show_title = True
         self._y_min = -1.08
         self._y_max = 1.08
+        self._bg_cache: Optional[QPixmap] = None
+        self._bg_cache_key: Optional[tuple] = None
+        self._cached_plot_rect = QRectF()
 
     def set_antialiasing(self, enabled: bool) -> None:
         self._antialiasing = bool(enabled)
         self.update()
+
+    def set_show_title(self, show: bool) -> None:
+        show_b = bool(show)
+        if show_b != self._show_title:
+            self._show_title = show_b
+            self._bg_cache = None
+            self.update()
 
     def set_data(
         self,
@@ -91,24 +102,24 @@ class WaveformPlotWidget(QWidget):
         self._is_clipping = bool(is_clipping)
         self.update()
 
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, self._antialiasing)
-
-        w = self.width()
-        h = self.height()
-
-        # Fundo geral do card
-        p.fillRect(0, 0, w, h, QColor("#FFFFFF"))
-        p.setPen(QPen(QColor("#D0D7E2"), 1.0))
-        p.drawRect(0, 0, w - 1, h - 1)
+    def _ensure_background_cache(self, w: int, h: int, dpr: float) -> QRectF:
+        key = (
+            w,
+            h,
+            round(dpr, 2),
+            round(self._x_min_ms, 4),
+            round(self._x_max_ms, 4),
+            self._show_title,
+        )
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._cached_plot_rect
 
         compact = w < 460
-        short_h = h < 210
-        margin_l = 48 if compact else 62
-        margin_r = 12 if compact else 20
-        margin_t = 28 if compact else 34
-        margin_b = 36 if compact else 42
+        short_h = h < 195
+        margin_l = 48 if compact else 60
+        margin_r = 12 if compact else 18
+        margin_t = (28 if compact else 32) if self._show_title else 10
+        margin_b = 34 if compact else 40
         plot_rect = QRectF(
             margin_l,
             margin_t,
@@ -116,23 +127,32 @@ class WaveformPlotWidget(QWidget):
             max(10, h - margin_t - margin_b),
         )
 
-        # Área interna do gráfico
-        p.fillRect(plot_rect, QColor("#FAFBFD"))
+        pix = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(QColor("#FFFFFF"))
 
-        # Título
-        title_font = QFont("Sans", 9 if compact else 10, QFont.Weight.Bold)
-        p.setFont(title_font)
-        p.setPen(QColor("#1A2332"))
-        wave_title = (
-            "Forma de Onda (Trigger Auto)"
-            if compact
-            else "Forma de Onda no Tempo (Alinhada por Trigger Auto)"
-        )
-        p.drawText(
-            QRectF(margin_l, 3, plot_rect.width(), margin_t - 6),
-            Qt.AlignmentFlag.AlignCenter,
-            wave_title,
-        )
+        bp = QPainter(pix)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
+        # Borda do card e área interna
+        bp.setPen(QPen(QColor("#D0D7E2"), 1.0))
+        bp.drawRect(0, 0, w - 1, h - 1)
+        bp.fillRect(plot_rect, QColor("#FAFBFD"))
+
+        if self._show_title:
+            title_font = QFont("Sans", 9 if compact else 10, QFont.Weight.Bold)
+            bp.setFont(title_font)
+            bp.setPen(QColor("#1A2332"))
+            wave_title = (
+                "Forma de Onda (Trigger Auto)"
+                if compact
+                else "Forma de Onda no Tempo (Alinhada por Trigger Auto)"
+            )
+            bp.drawText(
+                QRectF(margin_l, 3, plot_rect.width(), margin_t - 6),
+                Qt.AlignmentFlag.AlignCenter,
+                wave_title,
+            )
 
         def map_x(val_ms: float) -> float:
             frac = (val_ms - self._x_min_ms) / (self._x_max_ms - self._x_min_ms)
@@ -143,18 +163,17 @@ class WaveformPlotWidget(QWidget):
             return plot_rect.bottom() - frac * plot_rect.height()
 
         # Grade e ticks
-        tick_font = QFont("Sans", 7 if compact else 8)
-        p.setFont(tick_font)
+        bp.setFont(QFont("Sans", 7 if compact else 8))
         grid_pen = QPen(QColor("#E3E8F0"), 1.0, Qt.PenStyle.SolidLine)
         axis_text_color = QColor("#4A5568")
 
         y_ticks = [-1.0, 0.0, 1.0] if short_h else [-1.0, -0.5, 0.0, 0.5, 1.0]
         for yt in y_ticks:
             py = map_y(yt)
-            p.setPen(QPen(QColor("#CBD5E1"), 1.0) if yt == 0.0 else grid_pen)
-            p.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
-            p.setPen(axis_text_color)
-            p.drawText(
+            bp.setPen(QPen(QColor("#CBD5E1"), 1.0) if yt == 0.0 else grid_pen)
+            bp.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
+            bp.setPen(axis_text_color)
+            bp.drawText(
                 QRectF(4, py - 9, margin_l - 8, 18),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 f"{yt:+.1f}",
@@ -169,12 +188,12 @@ class WaveformPlotWidget(QWidget):
         for xt in x_ticks:
             px = map_x(xt)
             if plot_rect.left() - 1 <= px <= plot_rect.right() + 1:
-                p.setPen(grid_pen)
-                p.drawLine(QPointF(px, plot_rect.top()), QPointF(px, plot_rect.bottom()))
+                bp.setPen(grid_pen)
+                bp.drawLine(QPointF(px, plot_rect.top()), QPointF(px, plot_rect.bottom()))
                 lbl = f"{xt:.1f}" if (self._x_max_ms - self._x_min_ms) < 10.0 else f"{xt:.0f}"
                 if px - 20 > last_tick_right:
-                    p.setPen(axis_text_color)
-                    p.drawText(
+                    bp.setPen(axis_text_color)
+                    bp.drawText(
                         QRectF(px - 24, plot_rect.bottom() + 3, 48, 15),
                         Qt.AlignmentFlag.AlignCenter,
                         lbl,
@@ -182,41 +201,69 @@ class WaveformPlotWidget(QWidget):
                     last_tick_right = px + 20
 
         # Rótulos dos eixos
-        label_font = QFont("Sans", 8, QFont.Weight.DemiBold)
-        p.setFont(label_font)
-        p.setPen(QColor("#2D3748"))
-        p.drawText(
+        bp.setFont(QFont("Sans", 8, QFont.Weight.DemiBold))
+        bp.setPen(QColor("#2D3748"))
+        bp.drawText(
             QRectF(plot_rect.left(), h - 18, plot_rect.width(), 16),
             Qt.AlignmentFlag.AlignCenter,
             "Tempo (ms)" if compact else "Tempo após Trigger (ms)",
         )
-        p.save()
-        p.translate(12 if compact else 16, plot_rect.center().y())
-        p.rotate(-90)
-        p.drawText(
+        bp.save()
+        bp.translate(12 if compact else 16, plot_rect.center().y())
+        bp.rotate(-90)
+        bp.drawText(
             QRectF(-plot_rect.height() / 2, -10, plot_rect.height(), 20),
             Qt.AlignmentFlag.AlignCenter,
             "Amplitude" if (compact or short_h) else "Amplitude Normalizada",
         )
-        p.restore()
+        bp.restore()
 
-        # Recorta desenho dentro da área de plotagem
-        p.save()
-        p.setClipRect(plot_rect)
-
-        # Linhas de referência de saturação (+/- 1.0)
-        clip_pen = QPen(QColor("#F59E0B"), 1.0, Qt.PenStyle.DashLine)
-        p.setPen(clip_pen)
+        # Linhas estáticas de referência de saturação (+/- 1.0)
+        bp.save()
+        bp.setClipRect(plot_rect)
+        bp.setPen(QPen(QColor("#F59E0B"), 1.0, Qt.PenStyle.DashLine))
         for bound in (-1.0, 1.0):
             py = map_y(bound)
-            p.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
+            bp.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
+        bp.restore()
+
+        # Borda do gráfico
+        bp.setPen(QPen(QColor("#94A3B8"), 1.0))
+        bp.drawRect(plot_rect)
+        bp.end()
+
+        self._bg_cache = pix
+        self._bg_cache_key = key
+        self._cached_plot_rect = plot_rect
+        return plot_rect
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = self.width()
+        h = self.height()
+        if w <= 2 or h <= 2:
+            return
+        dpr = float(self.devicePixelRatioF())
+        plot_rect = self._ensure_background_cache(w, h, dpr)
+
+        p = QPainter(self)
+        if self._bg_cache is not None:
+            p.drawPixmap(0, 0, self._bg_cache)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, self._antialiasing)
+
+        def map_y(val: float) -> float:
+            frac = (val - self._y_min) / (self._y_max - self._y_min)
+            return plot_rect.bottom() - frac * plot_rect.height()
+
+        # Recorta desenho dinâmico dentro da área de plotagem
+        p.save()
+        p.setClipRect(plot_rect)
 
         # Linha de nível de trigger
         trig_y = map_y(self._trig_level)
         p.setPen(QPen(QColor("#DC2626"), 1.1, Qt.PenStyle.DotLine))
         p.drawLine(QPointF(plot_rect.left(), trig_y), QPointF(plot_rect.right(), trig_y))
 
-        # Traço da forma de onda (com decimação min/max por coluna quando denso)
+        # Traço da forma de onda (com decimação min/max vetorizada por coluna quando denso)
         if self._t_ms.size >= 2 and self._y.size == self._t_ms.size:
             i0 = int(np.searchsorted(self._t_ms, self._x_min_ms, side="left"))
             i1 = int(np.searchsorted(self._t_ms, self._x_max_ms, side="right"))
@@ -234,28 +281,24 @@ class WaveformPlotWidget(QWidget):
 
                 max_cols = max(200, int(plot_rect.width()))
                 if px_arr.size > max_cols * 2:
-                    # Envelope min/max por bin horizontal para 60 FPS sem perder picos
-                    step = px_arr.size / max_cols
-                    pts: list[QPointF] = []
-                    for col in range(max_cols):
-                        a = int(col * step)
-                        b = max(a + 1, int((col + 1) * step))
-                        seg_y = py_arr[a:b]
-                        x_mid = float(px_arr[a])
-                        pts.append(QPointF(x_mid, float(np.min(seg_y))))
-                        pts.append(QPointF(x_mid, float(np.max(seg_y))))
+                    edges = np.linspace(0, px_arr.size, max_cols + 1, dtype=np.int32)
+                    starts = edges[:-1]
+                    mins = np.minimum.reduceat(py_arr, starts)
+                    maxs = np.maximum.reduceat(py_arr, starts)
+                    xs = px_arr[starts]
+                    pts = [
+                        pt
+                        for x_val, y_lo, y_hi in zip(xs.tolist(), mins.tolist(), maxs.tolist())
+                        for pt in (QPointF(x_val, y_lo), QPointF(x_val, y_hi))
+                    ]
                     poly = QPolygonF(pts)
                 else:
-                    poly = QPolygonF([QPointF(float(x), float(y)) for x, y in zip(px_arr, py_arr)])
+                    poly = QPolygonF([QPointF(x, y) for x, y in zip(px_arr.tolist(), py_arr.tolist())])
 
                 p.setPen(QPen(QColor("#0D4CD9"), 1.35))
                 p.drawPolyline(poly)
 
         p.restore()
-
-        # Borda do gráfico
-        p.setPen(QPen(QColor("#94A3B8"), 1.0))
-        p.drawRect(plot_rect)
 
         # Legenda compacta no canto superior direito (oculta em cards muito estreitos/baixos)
         if plot_rect.width() >= 260 and plot_rect.height() >= 110:
@@ -290,7 +333,7 @@ class SpectrumPlotWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(220, 160)
+        self.setMinimumSize(220, 150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._freqs = np.array([0.0, 1.0], dtype=np.float64)
@@ -308,15 +351,26 @@ class SpectrumPlotWidget(QWidget):
         self._chord_notes: list[tuple[float, float, str]] = []
         self._chord_summary = ""
         self._antialiasing = True
+        self._show_title = True
         self._f_min = 0.0
         self._f_max = 5000.0
         self._log_scale = False
         self._y_min = -120.0
         self._y_max = 5.0
+        self._bg_cache: Optional[QPixmap] = None
+        self._bg_cache_key: Optional[tuple] = None
+        self._cached_plot_rect = QRectF()
 
     def set_antialiasing(self, enabled: bool) -> None:
         self._antialiasing = bool(enabled)
         self.update()
+
+    def set_show_title(self, show: bool) -> None:
+        show_b = bool(show)
+        if show_b != self._show_title:
+            self._show_title = show_b
+            self._bg_cache = None
+            self.update()
 
     def set_data(
         self,
@@ -357,45 +411,162 @@ class SpectrumPlotWidget(QWidget):
         self._chord_summary = chord_summary
         self.update()
 
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, self._antialiasing)
-
-        w = self.width()
-        h = self.height()
-
-        p.fillRect(0, 0, w, h, QColor("#FFFFFF"))
-        p.setPen(QPen(QColor("#D0D7E2"), 1.0))
-        p.drawRect(0, 0, w - 1, h - 1)
+    def _ensure_background_cache(self, w: int, h: int, dpr: float) -> QRectF:
+        f_lo = max(20.0, self._f_min) if self._log_scale else max(0.0, self._f_min)
+        f_hi = max(f_lo + 10.0, self._f_max)
+        key = (
+            w,
+            h,
+            round(dpr, 2),
+            round(f_lo, 2),
+            round(f_hi, 2),
+            self._log_scale,
+            self._show_title,
+        )
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._cached_plot_rect
 
         compact = w < 460
-        short_h = h < 210
-        margin_l = 46 if compact else 58
-        margin_r = 12 if compact else 20
-        margin_t = 28 if compact else 34
-        margin_b = 36 if compact else 42
+        short_h = h < 195
+        margin_l = 46 if compact else 56
+        margin_r = 12 if compact else 18
+        margin_t = (28 if compact else 32) if self._show_title else 10
+        margin_b = 34 if compact else 40
         plot_rect = QRectF(
             margin_l,
             margin_t,
             max(10, w - margin_l - margin_r),
             max(10, h - margin_t - margin_b),
         )
-        p.fillRect(plot_rect, QColor("#FAFBFD"))
 
-        # Título
-        p.setFont(QFont("Sans", 9 if compact else 10, QFont.Weight.Bold))
-        p.setPen(QColor("#1A2332"))
-        scale_tag = "Log" if (compact and self._log_scale) else ("Linear" if compact else ("Escala Log" if self._log_scale else "Escala Linear"))
-        fft_title = (
-            f"Espectro FFT (dBFS · {scale_tag})"
-            if compact
-            else f"Espectro de Magnitude FFT (dBFS · {scale_tag})"
-        )
-        p.drawText(
-            QRectF(margin_l, 3, plot_rect.width(), margin_t - 6),
+        pix = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(QColor("#FFFFFF"))
+
+        bp = QPainter(pix)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
+        bp.setPen(QPen(QColor("#D0D7E2"), 1.0))
+        bp.drawRect(0, 0, w - 1, h - 1)
+        bp.fillRect(plot_rect, QColor("#FAFBFD"))
+
+        if self._show_title:
+            bp.setFont(QFont("Sans", 9 if compact else 10, QFont.Weight.Bold))
+            bp.setPen(QColor("#1A2332"))
+            scale_tag = (
+                "Log"
+                if (compact and self._log_scale)
+                else ("Linear" if compact else ("Escala Log" if self._log_scale else "Escala Linear"))
+            )
+            fft_title = (
+                f"Espectro FFT (dBFS · {scale_tag})"
+                if compact
+                else f"Espectro de Magnitude FFT (dBFS · {scale_tag})"
+            )
+            bp.drawText(
+                QRectF(margin_l, 3, plot_rect.width(), margin_t - 6),
+                Qt.AlignmentFlag.AlignCenter,
+                fft_title,
+            )
+
+        log_lo = math.log10(f_lo) if self._log_scale else 0.0
+        log_hi = math.log10(f_hi) if self._log_scale else 1.0
+
+        def map_x(freq: float) -> float:
+            if self._log_scale:
+                val = math.log10(max(freq, f_lo))
+                frac = (val - log_lo) / max(1e-9, (log_hi - log_lo))
+            else:
+                frac = (freq - f_lo) / max(1e-9, (f_hi - f_lo))
+            return plot_rect.left() + frac * plot_rect.width()
+
+        def map_y(db_val: float) -> float:
+            clamped = max(self._y_min, min(self._y_max, db_val))
+            frac = (clamped - self._y_min) / (self._y_max - self._y_min)
+            return plot_rect.bottom() - frac * plot_rect.height()
+
+        # Grade e ticks
+        bp.setFont(QFont("Sans", 7 if compact else 8))
+        grid_pen = QPen(QColor("#E3E8F0"), 1.0)
+        axis_text_color = QColor("#4A5568")
+
+        y_ticks = (-120, -80, -40, 0) if short_h else (-120, -100, -80, -60, -40, -20, 0)
+        for yt in y_ticks:
+            py = map_y(float(yt))
+            bp.setPen(QPen(QColor("#CBD5E1"), 1.0) if yt == 0 else grid_pen)
+            bp.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
+            bp.setPen(axis_text_color)
+            bp.drawText(
+                QRectF(4, py - 9, margin_l - 8, 18),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{yt}",
+            )
+
+        if self._log_scale:
+            x_ticks = [
+                f for f in (20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
+                if f_lo <= f <= f_hi
+            ]
+        else:
+            x_ticks = _nice_ticks(f_lo, f_hi, target_count=4 if compact else 6)
+
+        fm_tick = bp.fontMetrics()
+        last_tick_right = -1e9
+        for xt in x_ticks:
+            px = map_x(float(xt))
+            if plot_rect.left() - 1 <= px <= plot_rect.right() + 1:
+                bp.setPen(grid_pen)
+                bp.drawLine(QPointF(px, plot_rect.top()), QPointF(px, plot_rect.bottom()))
+                lbl = _format_freq_label(float(xt))
+                half_w = max(14.0, fm_tick.horizontalAdvance(lbl) * 0.5 + 4.0)
+                if px - half_w >= last_tick_right:
+                    bp.setPen(axis_text_color)
+                    bp.drawText(
+                        QRectF(px - 26, plot_rect.bottom() + 3, 52, 15),
+                        Qt.AlignmentFlag.AlignCenter,
+                        lbl,
+                    )
+                    last_tick_right = px + half_w
+
+        # Rótulos dos eixos
+        bp.setFont(QFont("Sans", 8, QFont.Weight.DemiBold))
+        bp.setPen(QColor("#2D3748"))
+        bp.drawText(
+            QRectF(plot_rect.left(), h - 18, plot_rect.width(), 16),
             Qt.AlignmentFlag.AlignCenter,
-            fft_title,
+            "Frequência (Hz)",
         )
+        bp.save()
+        bp.translate(12 if compact else 16, plot_rect.center().y())
+        bp.rotate(-90)
+        bp.drawText(
+            QRectF(-plot_rect.height() / 2, -10, plot_rect.height(), 20),
+            Qt.AlignmentFlag.AlignCenter,
+            "dBFS" if short_h else "Magnitude (dBFS)",
+        )
+        bp.restore()
+
+        bp.setPen(QPen(QColor("#94A3B8"), 1.0))
+        bp.drawRect(plot_rect)
+        bp.end()
+
+        self._bg_cache = pix
+        self._bg_cache_key = key
+        self._cached_plot_rect = plot_rect
+        return plot_rect
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = self.width()
+        h = self.height()
+        if w <= 2 or h <= 2:
+            return
+        dpr = float(self.devicePixelRatioF())
+        plot_rect = self._ensure_background_cache(w, h, dpr)
+
+        p = QPainter(self)
+        if self._bg_cache is not None:
+            p.drawPixmap(0, 0, self._bg_cache)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, self._antialiasing)
 
         f_lo = max(20.0, self._f_min) if self._log_scale else max(0.0, self._f_min)
         f_hi = max(f_lo + 10.0, self._f_max)
@@ -414,67 +585,6 @@ class SpectrumPlotWidget(QWidget):
             clamped = max(self._y_min, min(self._y_max, db_val))
             frac = (clamped - self._y_min) / (self._y_max - self._y_min)
             return plot_rect.bottom() - frac * plot_rect.height()
-
-        # Grade e ticks
-        p.setFont(QFont("Sans", 7 if compact else 8))
-        grid_pen = QPen(QColor("#E3E8F0"), 1.0)
-        axis_text_color = QColor("#4A5568")
-
-        y_ticks = (-120, -80, -40, 0) if short_h else (-120, -100, -80, -60, -40, -20, 0)
-        for yt in y_ticks:
-            py = map_y(float(yt))
-            p.setPen(QPen(QColor("#CBD5E1"), 1.0) if yt == 0 else grid_pen)
-            p.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
-            p.setPen(axis_text_color)
-            p.drawText(
-                QRectF(4, py - 9, margin_l - 8, 18),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{yt}",
-            )
-
-        if self._log_scale:
-            x_ticks = [
-                f for f in (20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
-                if f_lo <= f <= f_hi
-            ]
-        else:
-            x_ticks = _nice_ticks(f_lo, f_hi, target_count=4 if compact else 6)
-
-        fm_tick = p.fontMetrics()
-        last_tick_right = -1e9
-        for xt in x_ticks:
-            px = map_x(float(xt))
-            if plot_rect.left() - 1 <= px <= plot_rect.right() + 1:
-                p.setPen(grid_pen)
-                p.drawLine(QPointF(px, plot_rect.top()), QPointF(px, plot_rect.bottom()))
-                lbl = _format_freq_label(float(xt))
-                half_w = max(14.0, fm_tick.horizontalAdvance(lbl) * 0.5 + 4.0)
-                if px - half_w >= last_tick_right:
-                    p.setPen(axis_text_color)
-                    p.drawText(
-                        QRectF(px - 26, plot_rect.bottom() + 3, 52, 15),
-                        Qt.AlignmentFlag.AlignCenter,
-                        lbl,
-                    )
-                    last_tick_right = px + half_w
-
-        # Rótulos dos eixos
-        p.setFont(QFont("Sans", 8, QFont.Weight.DemiBold))
-        p.setPen(QColor("#2D3748"))
-        p.drawText(
-            QRectF(plot_rect.left(), h - 18, plot_rect.width(), 16),
-            Qt.AlignmentFlag.AlignCenter,
-            "Frequência (Hz)",
-        )
-        p.save()
-        p.translate(12 if compact else 16, plot_rect.center().y())
-        p.rotate(-90)
-        p.drawText(
-            QRectF(-plot_rect.height() / 2, -10, plot_rect.height(), 20),
-            Qt.AlignmentFlag.AlignCenter,
-            "dBFS" if short_h else "Magnitude (dBFS)",
-        )
-        p.restore()
 
         # Helper para projetar espectro preservando picos por coluna de pixel
         def build_curve(freqs_arr: np.ndarray, mag_arr: np.ndarray) -> list[QPointF]:
@@ -509,9 +619,9 @@ class SpectrumPlotWidget(QWidget):
                 np.minimum.at(min_py, col_idx, py_arr)
                 valid_cols = np.flatnonzero(min_py <= plot_rect.bottom() + 1.0)
                 xs = plot_rect.left() + (valid_cols / max(1, n_cols - 1)) * plot_rect.width()
-                return [QPointF(float(x), float(y)) for x, y in zip(xs, min_py[valid_cols])]
+                return [QPointF(x, y) for x, y in zip(xs.tolist(), min_py[valid_cols].tolist())]
 
-            return [QPointF(float(x), float(y)) for x, y in zip(px_arr, py_arr)]
+            return [QPointF(x, y) for x, y in zip(px_arr.tolist(), py_arr.tolist())]
 
         p.save()
         p.setClipRect(plot_rect)
@@ -523,18 +633,20 @@ class SpectrumPlotWidget(QWidget):
                 p.setPen(QPen(QColor(217, 119, 6, 175), 1.2, Qt.PenStyle.DashLine))
                 p.drawPolyline(QPolygonF(hold_pts))
 
-        # Curva principal + preenchimento translúcido
+        # Curva principal + preenchimento translúcido em chamada única
         spec_pts = build_curve(self._freqs, self._mag_dbfs)
         if len(spec_pts) >= 2:
-            fill_path = QPainterPath()
-            fill_path.moveTo(spec_pts[0].x(), plot_rect.bottom())
-            for pt in spec_pts:
-                fill_path.lineTo(pt)
-            fill_path.lineTo(spec_pts[-1].x(), plot_rect.bottom())
-            fill_path.closeSubpath()
-            p.fillPath(fill_path, QBrush(QColor(13, 76, 217, 36)))
+            fill_pts = [
+                QPointF(spec_pts[0].x(), plot_rect.bottom()),
+                *spec_pts,
+                QPointF(spec_pts[-1].x(), plot_rect.bottom()),
+            ]
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(13, 76, 217, 36)))
+            p.drawPolygon(QPolygonF(fill_pts))
 
             p.setPen(QPen(QColor("#0D4CD9"), 1.35))
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPolyline(QPolygonF(spec_pts))
 
         # Marcadores dos harmônicos detectados (esmeralda translúcido)

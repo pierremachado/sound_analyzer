@@ -261,7 +261,7 @@ class AudioInputStream:
         self._running = True
 
     def _start_parec(self) -> None:
-        latency_ms = max(15, min(60, round((self.chunk_size / self.sample_rate) * 1000)))
+        latency_ms = max(6, min(60, round((self.chunk_size / self.sample_rate) * 1000)))
         cmd = [
             "parec",
             "--raw",

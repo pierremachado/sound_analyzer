@@ -38,7 +38,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -86,6 +85,7 @@ from src.ui import (
     ElidedLabel,
     FlowLayout,
     LayoutTier,
+    PlotDockWidget,
     SpectrumPlotWidget,
     VideoDockWidget,
     WaveformPlotWidget,
@@ -100,8 +100,8 @@ OUTPUT_DIR = BASE_DIR / "outputs"
 
 DEFAULT_SAMPLE_RATE = 44100
 DEFAULT_FFT_SIZE = 4096
-DEFAULT_CHUNK_SIZE = 1024
-UI_REFRESH_MS = 30  # ~33 FPS
+DEFAULT_CHUNK_SIZE = 512
+UI_REFRESH_MS = 16  # ~60 FPS padrão (perfil Fluido)
 
 FFT_VIEW_MODES: list[tuple[str, float, float, bool]] = [
     ("0 - 2 kHz (Voz / Graves)", 0.0, 2000.0, False),
@@ -120,7 +120,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         fft_size: Optional[int] = None,
         auto_start_audio: bool = True,
-        profile: str = "full",
+        profile: str = "smooth",
         fps: Optional[int] = None,
     ) -> None:
         super().__init__()
@@ -240,14 +240,15 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self._profile: PerformanceProfile = PERFORMANCE_PROFILES.get(
-            profile, PERFORMANCE_PROFILES["full"]
+            profile, PERFORMANCE_PROFILES["smooth"]
         )
         self._fps_override: Optional[int] = (
-            max(5, min(60, int(fps))) if fps is not None else None
+            max(5, min(240, int(fps))) if fps is not None else None
         )
         self._mic_sample_rate = int(sample_rate)
         self.sample_rate = int(sample_rate)
         self.fft_size = int(fft_size) if fft_size is not None else self._profile.fft_size
+        self._active_chunk_size = self._effective_chunk_size()
         self.sources: list[AudioSource] = []
         self.stream: Optional[AudioInputStream] = None
         self.player: Optional[AudioFilePlayer] = None
@@ -277,7 +278,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._full_track_label = ""
         self._layout_tier: Optional[LayoutTier] = None
         self._telemetry_single_col: Optional[bool] = None
-        self._splitter_vertical: Optional[bool] = None
+        self._plots_orientation: Qt.Orientation = Qt.Orientation.Vertical
 
         self._timer = QTimer(self)
         self._timer.setInterval(UI_REFRESH_MS)
@@ -545,20 +546,43 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.player_bar.setVisible(False)
         self.root_layout.addWidget(self.player_bar)
 
-        # --- 2. ÁREA DOS GRÁFICOS (SUB-QMAINWINDOW COM DOCK LIVRE + PiP PARA VÍDEO) ---
+        # --- 2. ÁREA DOS GRÁFICOS (DOCKS ARRASTÁVEIS + PiP PARA ONDA, FFT E VÍDEO) ---
         self.plots_host = QMainWindow()
         self.plots_host.setWindowFlags(Qt.WindowType.Widget)
         self.plots_host.setDockNestingEnabled(True)
-        self.plots_host.setStyleSheet("QMainWindow { background-color: transparent; }")
+        self.plots_host.setStyleSheet(
+            "QMainWindow { background-color: transparent; }"
+            "QMainWindow::separator { background: #CFD9E8; width: 5px; height: 5px; }"
+            "QMainWindow::separator:hover { background: #94A3B8; }"
+        )
+        self.plots_host.setCentralWidget(None)
 
-        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.wave_plot = WaveformPlotWidget()
+        self.wave_plot.set_show_title(False)
         self.fft_plot = SpectrumPlotWidget()
-        self.main_splitter.addWidget(self.wave_plot)
-        self.main_splitter.addWidget(self.fft_plot)
-        self.main_splitter.setStretchFactor(0, 56)
-        self.main_splitter.setStretchFactor(1, 44)
-        self.plots_host.setCentralWidget(self.main_splitter)
+        self.fft_plot.set_show_title(False)
+
+        self.wave_dock = PlotDockWidget(
+            "Forma de Onda no Tempo (Trigger Auto)",
+            self.wave_plot,
+            self.plots_host,
+            object_name="waveDock",
+        )
+        self.fft_dock = PlotDockWidget(
+            "Espectro de Magnitude FFT (dBFS)",
+            self.fft_plot,
+            self.plots_host,
+            object_name="fftDock",
+        )
+        self.wave_dock.layout_toggle_requested.connect(self.toggle_plots_orientation)
+        self.fft_dock.layout_toggle_requested.connect(self.toggle_plots_orientation)
+
+        # Padrão em todos os tamanhos: Forma de Onda em cima + Espectro FFT embaixo
+        self.plots_host.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.wave_dock)
+        self.plots_host.splitDockWidget(self.wave_dock, self.fft_dock, Qt.Orientation.Vertical)
+        self.plots_host.resizeDocks([self.wave_dock, self.fft_dock], [460, 540], Qt.Orientation.Vertical)
+        self.wave_dock.set_orientation_hint(is_vertical=True)
+        self.fft_dock.set_orientation_hint(is_vertical=True)
 
         self.video_dock = VideoDockWidget(self.plots_host)
         self.video_dock.dock_area_requested.connect(self._dock_video_to)
@@ -928,22 +952,7 @@ class SoundOscilloscopeWindow(QMainWindow):
                 ):
                     self._dock_video_to(Qt.DockWidgetArea.TopDockWidgetArea)
 
-        # 4. Orientação adaptativa do splitter (Vertical em 25%/50% quando há altura suficiente)
-        want_vertical = (width < 1020) and (height >= 520)
-        if force or (want_vertical != self._splitter_vertical):
-            self._splitter_vertical = want_vertical
-            if want_vertical:
-                self.main_splitter.setOrientation(Qt.Orientation.Vertical)
-                self.main_splitter.setStretchFactor(0, 46)
-                self.main_splitter.setStretchFactor(1, 54)
-                self.main_splitter.setSizes([460, 540])
-            else:
-                self.main_splitter.setOrientation(Qt.Orientation.Horizontal)
-                self.main_splitter.setStretchFactor(0, 56)
-                self.main_splitter.setStretchFactor(1, 44)
-                self.main_splitter.setSizes([560, 440])
-
-        # 5. Colunas e tipografia da telemetria
+        # 4. Colunas e tipografia da telemetria
         want_single_col = width < 820
         if force or tier_changed or (want_single_col != self._telemetry_single_col):
             self._telemetry_single_col = want_single_col
@@ -977,6 +986,35 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.fft_opts_layout.invalidate()
         self.fft_opts_frame.updateGeometry()
         self.root_layout.invalidate()
+
+    def set_plots_orientation(self, orientation: Qt.Orientation) -> None:
+        """Organiza Forma de Onda e Espectro FFT empilhados (Vertical) ou lado a lado (Horizontal)."""
+        self._plots_orientation = orientation
+        if self.wave_dock.isFloating():
+            self.wave_dock.set_pip_mode(False)
+        if self.fft_dock.isFloating():
+            self.fft_dock.set_pip_mode(False)
+
+        self.plots_host.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.wave_dock)
+        self.plots_host.splitDockWidget(self.wave_dock, self.fft_dock, orientation)
+        is_vert = orientation == Qt.Orientation.Vertical
+        sizes = [460, 540] if is_vert else [540, 460]
+        self.plots_host.resizeDocks([self.wave_dock, self.fft_dock], sizes, orientation)
+        self.wave_dock.set_orientation_hint(is_vertical=is_vert)
+        self.fft_dock.set_orientation_hint(is_vertical=is_vert)
+
+    def toggle_plots_orientation(self) -> None:
+        """Alterna rapidamente entre gráficos empilhados (Vertical) e lado a lado (Horizontal)."""
+        next_orient = (
+            Qt.Orientation.Horizontal
+            if self._plots_orientation == Qt.Orientation.Vertical
+            else Qt.Orientation.Vertical
+        )
+        self.set_plots_orientation(next_orient)
+
+    def _update_fft_dock_title(self, is_log: bool) -> None:
+        scale_tag = "Escala Log" if is_log else "Escala Linear"
+        self.fft_dock.set_header_title(f"Espectro de Magnitude FFT (dBFS · {scale_tag})")
 
     def _populate_sources(self) -> None:
         self.cmb_source.blockSignals(True)
@@ -1167,6 +1205,15 @@ class SoundOscilloscopeWindow(QMainWindow):
     def _effective_fps(self) -> int:
         return self._fps_override if self._fps_override is not None else self._profile.fps
 
+    def _effective_chunk_size(self) -> int:
+        if self._fps_override is not None:
+            if self._fps_override >= 80:
+                return 256
+            if self._fps_override >= 45:
+                return 512
+            return 1024
+        return self._profile.chunk_size
+
     def _update_panel_title(self) -> None:
         tier = self._layout_tier or classify_layout_tier(self.width())
         if tier == LayoutTier.COMPACT:
@@ -1259,7 +1306,7 @@ class SoundOscilloscopeWindow(QMainWindow):
                 audio=audio,
                 volume=self.sld_volume.value() / 100.0,
                 loop=self.chk_loop.isChecked(),
-                chunk_frames=DEFAULT_CHUNK_SIZE,
+                chunk_frames=self._effective_chunk_size(),
                 enable_audio_output=enable_audio_output,
             )
 
@@ -1459,14 +1506,16 @@ class SoundOscilloscopeWindow(QMainWindow):
             return
 
         src = self.sources[idx]
+        chunk_sz = self._effective_chunk_size()
         try:
             self.stream = AudioInputStream(
                 source=src,
                 sample_rate=self.sample_rate,
                 buffer_size=max(8192, self.fft_size),
-                chunk_size=DEFAULT_CHUNK_SIZE,
+                chunk_size=chunk_sz,
             )
             self.stream.start()
+            self._active_chunk_size = chunk_sz
             self._last_frame_counter = -1
             self._peak_hold_dbfs = None
         except Exception as exc:
@@ -1511,7 +1560,7 @@ class SoundOscilloscopeWindow(QMainWindow):
             self._start_selected_source()
 
     def _on_profile_changed(self, _index: int) -> None:
-        key = str(self.cmb_profile.currentData() or "full")
+        key = str(self.cmb_profile.currentData() or "smooth")
         self.apply_profile(key, keep_fft_size=False, reprocess=True)
 
     def apply_profile(
@@ -1521,8 +1570,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         keep_fft_size: bool = False,
         reprocess: bool = True,
     ) -> None:
-        """Aplica um perfil modular de desempenho (Completo, Leve ou Só FFT)."""
-        prof = PERFORMANCE_PROFILES.get(profile_key, PERFORMANCE_PROFILES["full"])
+        """Aplica um perfil modular de desempenho (Fluido, Turbo, Completo, Leve ou Só FFT)."""
+        prof = PERFORMANCE_PROFILES.get(profile_key, PERFORMANCE_PROFILES["smooth"])
         self._profile = prof
         self._frame_seq = 0
 
@@ -1533,10 +1582,14 @@ class SoundOscilloscopeWindow(QMainWindow):
             self.cmb_profile.blockSignals(False)
 
         eff_fps = self._effective_fps()
-        self._timer.setInterval(max(16, int(round(1000.0 / max(1, eff_fps)))))
+        self._timer.setTimerType(
+            Qt.TimerType.PreciseTimer if eff_fps >= 50 else Qt.TimerType.CoarseTimer
+        )
+        self._timer.setInterval(max(4, int(round(1000.0 / max(1, eff_fps)))))
 
         self.wave_plot.set_antialiasing(prof.antialiasing)
         self.fft_plot.set_antialiasing(prof.antialiasing)
+        self.wave_dock.setVisible(prof.show_waveform)
         self.wave_plot.setVisible(prof.show_waveform)
         self.sld_win.setEnabled(prof.show_waveform)
         self.sld_pan.setEnabled(prof.show_waveform)
@@ -1565,6 +1618,7 @@ class SoundOscilloscopeWindow(QMainWindow):
 
         target_fft = self.fft_size if keep_fft_size else prof.fft_size
         fft_changed = target_fft != self.fft_size
+        chunk_changed = self._effective_chunk_size() != self._active_chunk_size
         if fft_changed:
             idx_sz = self.cmb_fft_size.findData(target_fft)
             if idx_sz >= 0:
@@ -1579,8 +1633,10 @@ class SoundOscilloscopeWindow(QMainWindow):
             self.sld_win.setValue(max(64, cur_win))
             self.sld_win.blockSignals(False)
             self._update_zoom_label()
-            if not self._has_media_open() and not self.btn_pause.isChecked() and self.stream is not None:
-                self._start_selected_source()
+        if (fft_changed or chunk_changed) and (
+            not self._has_media_open() and not self.btn_pause.isChecked() and self.stream is not None
+        ):
+            self._start_selected_source()
 
         self._update_panel_title()
 
@@ -1781,6 +1837,7 @@ class SoundOscilloscopeWindow(QMainWindow):
 
         mode_idx = max(0, min(self.cmb_fft_mode.currentIndex(), len(FFT_VIEW_MODES) - 1))
         _, f_min, f_max_mode, is_log = FFT_VIEW_MODES[mode_idx]
+        self._update_fft_dock_title(is_log)
         f_max = (self.sample_rate / 2.0) if mode_idx == 3 else min(f_max_mode, self.sample_rate / 2.0)
 
         chord_mode = self.chk_detect_chords.isChecked()
@@ -2004,8 +2061,9 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._timer.stop()
         self._stop_stream()
         self._close_player()
-        if self.video_dock.isFloating():
-            self.video_dock.setVisible(False)
+        for dock in (self.video_dock, self.wave_dock, self.fft_dock):
+            if dock.isFloating():
+                dock.setVisible(False)
         super().closeEvent(event)
 
 
@@ -2021,9 +2079,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--profile",
-        choices=("full", "lite", "fft-only"),
-        default="full",
-        help="Perfil de desempenho: 'full' (Completo), 'lite' (Leve p/ laptop) ou 'fft-only' (Só FFT).",
+        choices=("smooth", "turbo", "full", "lite", "fft-only"),
+        default="smooth",
+        help=(
+            "Perfil de desempenho: 'smooth' (Fluido 60 FPS, padrão), 'turbo' (120 FPS), "
+            "'full' (Completo 30 FPS), 'lite' (Leve p/ laptop) ou 'fft-only' (Só FFT)."
+        ),
     )
     parser.add_argument(
         "--lite",
@@ -2046,7 +2107,7 @@ def main() -> None:
         "--fps",
         type=int,
         default=None,
-        help="Sobrepõe a taxa alvo de atualização da interface em FPS (ex.: 15, 20, 30).",
+        help="Sobrepõe a taxa alvo de atualização da interface em FPS (5 a 240, ex.: 30, 60, 120, 144).",
     )
     args, qt_args = parser.parse_known_args()
 
