@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""MIC_CAPTURE - Captura de bloco de amostras de áudio do microfone e salvamento.
+"""SOUND_CAPTURE - Captura de bloco de amostras de áudio e salvamento.
 
 Portado e adaptado de `uart_capture.m` (pbl2-pds/tools/octave).
 
 Uso autônomo no terminal:
-  python3 mic_capture.py
-  python3 mic_capture.py --duration 1.0 --rate 44100 --plot
+  python3 sound_capture.py
+  python3 sound_capture.py --duration 1.0 --rate 44100 --plot
 
-Uso integrado (importado pelo `mic_oscilloscope.py`):
+Uso integrado (importado pelo `sound_oscilloscope.py`):
   save_audio_capture(samples, sample_rate, data_dir=...)
 """
 

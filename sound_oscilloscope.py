@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""MIC_OSCILLOSCOPE - Osciloscópio Digital e Analisador FFT de Áudio em Tempo Real.
+"""SOUND_OSCILLOSCOPE - Osciloscópio Digital e Analisador FFT de Áudio em Tempo Real.
 
 Portado e adaptado de `uart_oscilloscope.m` (pbl2-pds/tools/octave) para análise
-em tempo real da entrada de microfone (ou monitor do sistema) em Python + Qt6:
+em tempo real da entrada de áudio (microfone, monitor do sistema ou arquivo de mídia)
+em Python + Qt6:
   1. Forma de onda no tempo alinhada por Trigger Auto (com Zoom e Pan)
   2. Espectro de Magnitude via FFT (dBFS) em escala linear ou logarítmica + Peak Hold
-  3. Painel de telemetria de áudio: Pico FFT, Nota Musical (cents), Fundamental (ACF),
+  3. Detecção de nota monofônica por harmônicas e detecção opcional de acordes (polifonia)
+  4. Painel de telemetria de áudio: Pico FFT, Nota Musical (cents), Acordes, Fundamental (ACF),
      RMS/Pico dBFS, Crest Factor, ZCR, Centróide Espectral e detecção de Clipping
-  4. Captura e salvamento imediato em data/ (.wav + .mat) e outputs/ (_osc.png)
+  5. Captura e salvamento imediato em data/ (.wav + .mat) e outputs/ (_osc.png)
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QVBoxLayout,
@@ -49,7 +52,7 @@ except Exception:
     QVideoSink = None  # type: ignore[assignment]
     _HAS_QT_MULTIMEDIA = False
 
-from mic_capture import save_audio_capture
+from sound_capture import save_audio_capture
 from src.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
     SUPPORTED_MEDIA_EXTENSIONS,
@@ -64,9 +67,11 @@ from src.audio import (
 )
 from src.metrics import AudioMetrics, compute_audio_metrics, frequency_to_musical_note
 from src.spectral import (
+    ChordResult,
     HarmonicPitchResult,
     SpectrumResult,
     compute_oscilloscope_spectrum,
+    estimate_chord_notes,
     estimate_harmonic_pitch,
 )
 from src.triggering import PeriodResult, TriggerResult, detect_signal_trigger, estimate_signal_period
@@ -91,7 +96,7 @@ FFT_VIEW_MODES: list[tuple[str, float, float, bool]] = [
 ]
 
 
-class MicOscilloscopeWindow(QMainWindow):
+class SoundOscilloscopeWindow(QMainWindow):
     """Janela principal do osciloscópio digital de áudio em tempo real."""
 
     def __init__(
@@ -101,7 +106,7 @@ class MicOscilloscopeWindow(QMainWindow):
         auto_start_audio: bool = True,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone)")
+        self.setWindowTitle("Sound Analyzer — Osciloscópio Digital & Analisador FFT em Tempo Real")
         self.resize(1280, 740)
         self.setStyleSheet(
             """
@@ -112,6 +117,14 @@ class MicOscilloscopeWindow(QMainWindow):
             QWidget#central QLabel, QWidget#central QCheckBox {
                 color: #1A2332;
                 font-size: 12px;
+            }
+            QWidget#central QCheckBox:disabled {
+                color: #94A3B8;
+            }
+            QFrame#fftOptionsBar {
+                background-color: #E9EFF7;
+                border: 1px solid #CFD9E8;
+                border-radius: 6px;
             }
             QComboBox, QPushButton {
                 padding: 4px 10px;
@@ -212,6 +225,7 @@ class MicOscilloscopeWindow(QMainWindow):
         self._per: Optional[PeriodResult] = None
         self._spec: Optional[SpectrumResult] = None
         self._pitch: Optional[HarmonicPitchResult] = None
+        self._chord: Optional[ChordResult] = None
         self._metrics: Optional[AudioMetrics] = None
         self._peak_hold_dbfs: Optional[np.ndarray] = None
         self._status_flash_text = ""
@@ -235,7 +249,7 @@ class MicOscilloscopeWindow(QMainWindow):
         root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(10)
 
-        # --- 1. BARRA SUPERIOR (FONTE DE ÁUDIO, FAIXA FFT, TAMANHO FFT, PEAK HOLD) ---
+        # --- 1. BARRA SUPERIOR (FONTE DE ÁUDIO, FAIXA FFT, TAMANHO FFT) ---
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
 
@@ -273,13 +287,6 @@ class MicOscilloscopeWindow(QMainWindow):
         self.cmb_fft_size.setCurrentIndex(idx_sz if idx_sz >= 0 else 1)
         self.cmb_fft_size.currentIndexChanged.connect(self._on_fft_size_changed)
 
-        self.chk_peak_hold = QCheckBox("Peak Hold")
-        self.chk_peak_hold.setStyleSheet("margin-left: 8px; font-weight: 600;")
-        self.chk_peak_hold.toggled.connect(self._on_peak_hold_toggled)
-
-        self.btn_reset_peak = QPushButton("Zerar Pico")
-        self.btn_reset_peak.clicked.connect(self._reset_peak_hold)
-
         top_bar.addWidget(lbl_src)
         top_bar.addWidget(self.cmb_source, 1)
         top_bar.addWidget(self.btn_refresh_src)
@@ -288,9 +295,54 @@ class MicOscilloscopeWindow(QMainWindow):
         top_bar.addWidget(self.cmb_fft_mode)
         top_bar.addWidget(lbl_fft_size)
         top_bar.addWidget(self.cmb_fft_size)
-        top_bar.addWidget(self.chk_peak_hold)
-        top_bar.addWidget(self.btn_reset_peak)
         root.addLayout(top_bar)
+
+        # --- 1.2 BARRA DE OPÇÕES DO ESPECTRO FFT (PICO, NOTA, ACORDES, PEAK HOLD) ---
+        fft_opts_frame = QFrame()
+        fft_opts_frame.setObjectName("fftOptionsBar")
+        fft_opts = QHBoxLayout(fft_opts_frame)
+        fft_opts.setContentsMargins(10, 5, 10, 5)
+        fft_opts.setSpacing(12)
+
+        lbl_fft_opts = QLabel("Marcações FFT:")
+        lbl_fft_opts.setStyleSheet("font-weight: 600;")
+
+        self.chk_show_peak = QCheckBox("Mostrar Pico")
+        self.chk_show_peak.setChecked(True)
+        self.chk_show_peak.setToolTip("Exibe o marcador vermelho do pico dominante de frequência no gráfico FFT")
+        self.chk_show_peak.toggled.connect(self._on_show_peak_toggled)
+
+        self.chk_show_note = QCheckBox("Mostrar Nota")
+        self.chk_show_note.setChecked(True)
+        self.chk_show_note.setToolTip(
+            "Exibe a linha da fundamental, harmônicos e nota musical monofônica no gráfico FFT"
+        )
+        self.chk_show_note.toggled.connect(self._on_show_note_toggled)
+
+        self.chk_detect_chords = QCheckBox("Detectar Acordes (Polifônico)")
+        self.chk_detect_chords.setChecked(False)
+        self.chk_detect_chords.setStyleSheet("font-weight: 600;")
+        self.chk_detect_chords.setToolTip(
+            "Opcional: identifica múltiplas notas simultâneas (ex.: C4 + E4 + G4 (C)) no espectro "
+            "e oculta automaticamente a marcação monofônica"
+        )
+        self.chk_detect_chords.toggled.connect(self._on_detect_chords_toggled)
+
+        self.chk_peak_hold = QCheckBox("Peak Hold")
+        self.chk_peak_hold.setStyleSheet("font-weight: 600;")
+        self.chk_peak_hold.toggled.connect(self._on_peak_hold_toggled)
+
+        self.btn_reset_peak = QPushButton("Zerar Pico")
+        self.btn_reset_peak.clicked.connect(self._reset_peak_hold)
+
+        fft_opts.addWidget(lbl_fft_opts)
+        fft_opts.addWidget(self.chk_show_peak)
+        fft_opts.addWidget(self.chk_show_note)
+        fft_opts.addWidget(self.chk_detect_chords)
+        fft_opts.addStretch(1)
+        fft_opts.addWidget(self.chk_peak_hold)
+        fft_opts.addWidget(self.btn_reset_peak)
+        root.addWidget(fft_opts_frame)
 
         # --- 1.5 BARRA DO PLAYER DE ARQUIVO (.WAV / .MP3) ---
         self.player_bar = QFrame()
@@ -408,6 +460,7 @@ class MicOscilloscopeWindow(QMainWindow):
         # --- 3. PAINEL ESCURO DE TELEMETRIA DE ÁUDIO ---
         pnl = QFrame()
         pnl.setObjectName("telemetryPanel")
+        pnl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         pnl_layout = QVBoxLayout(pnl)
         pnl_layout.setContentsMargins(14, 8, 14, 10)
         pnl_layout.setSpacing(6)
@@ -423,15 +476,17 @@ class MicOscilloscopeWindow(QMainWindow):
         mono = QFont("Monospace", 10)
         mono.setStyleHint(QFont.StyleHint.TypeWriter)
 
-        self.txt_left = QLabel("Aguardando sinal do microfone...")
+        self.txt_left = QLabel("Aguardando sinal de áudio...\n\n\n")
         self.txt_left.setFont(mono)
         self.txt_left.setStyleSheet("color: #59FF8C;")
         self.txt_left.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.txt_left.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
-        self.txt_right = QLabel("")
+        self.txt_right = QLabel("\n\n\n")
         self.txt_right.setFont(mono)
         self.txt_right.setStyleSheet("color: #73E6FF;")
         self.txt_right.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.txt_right.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
         cols.addWidget(self.txt_left, 1)
         cols.addWidget(self.txt_right, 1)
@@ -796,7 +851,7 @@ class MicOscilloscopeWindow(QMainWindow):
             self.btn_pip.blockSignals(False)
 
         mode_title = "Player Vídeo + FFT" if audio.has_video else "Player FFT"
-        self.setWindowTitle(f"Song Analyzer — {mode_title}: {audio.path.name}")
+        self.setWindowTitle(f"Sound Analyzer — {mode_title}: {audio.path.name}")
 
         # Mostra imediatamente o espectro instantâneo do início da faixa
         init_win = audio.get_mono_window(0, self.fft_size)
@@ -824,7 +879,7 @@ class MicOscilloscopeWindow(QMainWindow):
             self.video_dock.set_pip_mode(False)
         self.video_dock.setVisible(False)
         self._apply_sample_rate(self._mic_sample_rate)
-        self.setWindowTitle("Osciloscópio Digital & Analisador FFT em Tempo Real (Microfone)")
+        self.setWindowTitle("Sound Analyzer — Osciloscópio Digital & Analisador FFT em Tempo Real")
         self._peak_hold_dbfs = None
         self._last_player_sample = -1
         self._is_scrubbing = False
@@ -998,6 +1053,29 @@ class MicOscilloscopeWindow(QMainWindow):
         if not self.btn_pause.isChecked() and self.stream is not None:
             self._start_selected_source()
 
+    def _on_show_peak_toggled(self, _checked: bool) -> None:
+        self._redraw_current_frame()
+
+    def _on_show_note_toggled(self, _checked: bool) -> None:
+        self._redraw_current_frame()
+
+    def _on_detect_chords_toggled(self, checked: bool) -> None:
+        self.chk_show_note.setEnabled(not checked)
+        if checked:
+            self.chk_show_note.setToolTip(
+                "Indisponível enquanto 'Detectar Acordes' estiver ativo "
+                "(a marcação monofônica é ocultada automaticamente)"
+            )
+            if self._samples is not None and self._samples.size > 0:
+                self._chord = estimate_chord_notes(self._samples, self.sample_rate)
+        else:
+            self.chk_show_note.setToolTip(
+                "Exibe a linha da fundamental, harmônicos e nota musical monofônica no gráfico FFT"
+            )
+            self._chord = None
+        self._redraw_current_frame()
+        self._update_telemetry()
+
     def _on_peak_hold_toggled(self, checked: bool) -> None:
         if not checked:
             self._peak_hold_dbfs = None
@@ -1071,12 +1149,16 @@ class MicOscilloscopeWindow(QMainWindow):
         self.process_frame(samples)
 
     def process_frame(self, samples: np.ndarray) -> None:
-        """Executa trigger, período, FFT, pitch harmônico e métricas sobre um bloco e atualiza a UI."""
+        """Executa trigger, período, FFT, pitch harmônico, acordes (opcional) e métricas."""
         self._samples = np.asarray(samples, dtype=np.float64).ravel()
         self._trig = detect_signal_trigger(self._samples)
         self._per = estimate_signal_period(self._samples, self.sample_rate, self._trig)
         self._spec = compute_oscilloscope_spectrum(self._samples, self.sample_rate)
         self._pitch = estimate_harmonic_pitch(self._samples, self.sample_rate)
+        if self.chk_detect_chords.isChecked():
+            self._chord = estimate_chord_notes(self._samples, self.sample_rate)
+        else:
+            self._chord = None
         self._metrics = compute_audio_metrics(self._samples, self.sample_rate)
 
         if self.chk_peak_hold.isChecked():
@@ -1120,6 +1202,10 @@ class MicOscilloscopeWindow(QMainWindow):
         _, f_min, f_max_mode, is_log = FFT_VIEW_MODES[mode_idx]
         f_max = (self.sample_rate / 2.0) if mode_idx == 3 else min(f_max_mode, self.sample_rate / 2.0)
 
+        chord_mode = self.chk_detect_chords.isChecked()
+        show_peak = self.chk_show_peak.isChecked()
+        show_note = (not chord_mode) and self.chk_show_note.isChecked()
+
         peak_label = ""
         if math.isfinite(self._spec.peak_frequency) and self._spec.peak_dbfs > -95.0:
             peak_label = f"Pico: {self._spec.peak_frequency:.1f} Hz"
@@ -1128,7 +1214,7 @@ class MicOscilloscopeWindow(QMainWindow):
         note_label = ""
         harmonic_freqs = None
         harmonic_dbfs = None
-        if self._pitch is not None and self._pitch.valid:
+        if show_note and self._pitch is not None and self._pitch.valid:
             fundamental_freq = self._pitch.fundamental_hz
             note = frequency_to_musical_note(fundamental_freq)
             harmonic_freqs = self._pitch.harmonic_freqs
@@ -1137,6 +1223,15 @@ class MicOscilloscopeWindow(QMainWindow):
                 note_label = f"{note.note_name} ({note.cents:+d}c) · {fundamental_freq:.1f} Hz"
             else:
                 note_label = f"f0: {fundamental_freq:.1f} Hz"
+
+        chord_notes: list[tuple[float, float, str]] = []
+        chord_summary = ""
+        if chord_mode and self._chord is not None and self._chord.valid:
+            chord_notes = [
+                (dn.freq_hz, dn.peak_dbfs, dn.note_name)
+                for dn in self._chord.notes
+            ]
+            chord_summary = self._chord.formatted
 
         self.fft_plot.set_data(
             freqs=self._spec.freq_axis,
@@ -1152,6 +1247,10 @@ class MicOscilloscopeWindow(QMainWindow):
             note_label=note_label,
             harmonic_freqs=harmonic_freqs,
             harmonic_dbfs=harmonic_dbfs,
+            show_peak=show_peak,
+            show_note=show_note,
+            chord_notes=chord_notes,
+            chord_summary=chord_summary,
         )
 
     def _update_telemetry(self) -> None:
@@ -1190,12 +1289,22 @@ class MicOscilloscopeWindow(QMainWindow):
             else "---"
         )
 
-        self.txt_left.setText(
-            f"NOTA (HARMÔNICOS): {note_line}\n"
-            f"PICO FFT / ACF   : {peak_txt} | ACF: {acf_txt}\n"
-            f"TAXA / RESOLUÇÃO : fs = {self.sample_rate} Hz | N = {self._samples.size} (df = {df_hz:.2f} Hz)\n"
-            f"TRIGGER / TIMBRE : {self._trig.trig_str} | Centróide: {centroid_txt}"
-        )
+        left_lines = [
+            f"NOTA (HARMÔNICOS): {note_line}",
+            f"PICO FFT / ACF   : {peak_txt} | ACF: {acf_txt}",
+            f"TAXA / RESOLUÇÃO : fs = {self.sample_rate} Hz | N = {self._samples.size} (df = {df_hz:.2f} Hz)",
+            f"TRIGGER / TIMBRE : {self._trig.trig_str} | Centróide: {centroid_txt}",
+        ]
+        if self.chk_detect_chords.isChecked():
+            if self._chord is not None and self._chord.valid:
+                n_notes = len(self._chord.notes)
+                unit = "nota" if n_notes == 1 else "notas"
+                chord_txt = f"{self._chord.formatted} ({n_notes} {unit})"
+            else:
+                chord_txt = "sem notas / silêncio"
+            left_lines.insert(1, f"ACORDE (NOTAS)   : {chord_txt}")
+
+        self.txt_left.setText("\n".join(left_lines))
 
         clip_txt = "ALERTA: CLIPPING!" if metrics.is_clipping else "OK (sem clipping)"
         if self._loaded_audio is not None:
@@ -1290,7 +1399,7 @@ def main() -> None:
     sig_timer.start(200)
     sig_timer.timeout.connect(lambda: None)
 
-    window = MicOscilloscopeWindow(auto_start_audio=(args.media_file is None))
+    window = SoundOscilloscopeWindow(auto_start_audio=(args.media_file is None))
     if args.media_file:
         try:
             window.open_audio_file(args.media_file, auto_play=True)

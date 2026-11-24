@@ -551,7 +551,7 @@ class AudioFilePlayer:
             f"--rate={self.sample_rate}",
             f"--channels={self.audio.channels}",
             f"--latency-msec={latency_ms}",
-            "--client-name=SongAnalyzer",
+            "--client-name=SoundAnalyzer",
             f"--stream-name={self.audio.path.name}",
         ]
         proc = subprocess.Popen(

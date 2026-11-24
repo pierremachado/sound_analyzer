@@ -1,1 +1,1 @@
-"""Song Analyzer - Pacote de análise de áudio em tempo real."""
+"""Sound Analyzer - Pacote de análise de áudio em tempo real."""

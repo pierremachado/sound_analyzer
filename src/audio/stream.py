@@ -271,7 +271,7 @@ class AudioInputStream:
             f"--latency-msec={latency_ms}",
             "-d",
             str(self.source.device),
-            "--client-name=SongAnalyzer",
+            "--client-name=SoundAnalyzer",
         ]
         self._proc = subprocess.Popen(
             cmd,

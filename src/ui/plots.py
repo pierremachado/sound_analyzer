@@ -280,6 +280,10 @@ class SpectrumPlotWidget(QWidget):
         self._note_label = ""
         self._harmonic_freqs: Optional[np.ndarray] = None
         self._harmonic_dbfs: Optional[np.ndarray] = None
+        self._show_peak = True
+        self._show_note = True
+        self._chord_notes: list[tuple[float, float, str]] = []
+        self._chord_summary = ""
         self._f_min = 0.0
         self._f_max = 5000.0
         self._log_scale = False
@@ -301,6 +305,10 @@ class SpectrumPlotWidget(QWidget):
         note_label: str = "",
         harmonic_freqs: Optional[np.ndarray] = None,
         harmonic_dbfs: Optional[np.ndarray] = None,
+        show_peak: bool = True,
+        show_note: bool = True,
+        chord_notes: Optional[list[tuple[float, float, str]]] = None,
+        chord_summary: str = "",
     ) -> None:
         self._freqs = freqs
         self._mag_dbfs = mag_dbfs
@@ -315,6 +323,10 @@ class SpectrumPlotWidget(QWidget):
         self._note_label = note_label
         self._harmonic_freqs = harmonic_freqs
         self._harmonic_dbfs = harmonic_dbfs
+        self._show_peak = bool(show_peak)
+        self._show_note = bool(show_note)
+        self._chord_notes = list(chord_notes) if chord_notes else []
+        self._chord_summary = chord_summary
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -482,11 +494,13 @@ class SpectrumPlotWidget(QWidget):
 
         # Marcadores dos harmônicos detectados (esmeralda translúcido)
         has_fundamental = (
-            math.isfinite(self._fundamental_freq)
+            self._show_note
+            and math.isfinite(self._fundamental_freq)
             and f_lo <= self._fundamental_freq <= f_hi
         )
         if (
-            self._harmonic_freqs is not None
+            self._show_note
+            and self._harmonic_freqs is not None
             and self._harmonic_dbfs is not None
             and self._harmonic_freqs.size > 0
             and self._harmonic_freqs.size == self._harmonic_dbfs.size
@@ -506,7 +520,8 @@ class SpectrumPlotWidget(QWidget):
 
         # Marcador do pico dominante FFT (vermelho)
         has_peak = (
-            math.isfinite(self._peak_freq)
+            self._show_peak
+            and math.isfinite(self._peak_freq)
             and math.isfinite(self._peak_dbfs)
             and f_lo <= self._peak_freq <= f_hi
             and self._peak_dbfs > -95.0
@@ -517,20 +532,90 @@ class SpectrumPlotWidget(QWidget):
             and abs(self._peak_freq - self._fundamental_freq) <= max(2.0, 0.025 * self._fundamental_freq)
         )
 
-        def draw_pill(anchor_x: float, anchor_y: float, text: str, bg: QColor) -> None:
+        placed_pills: list[QRectF] = []
+
+        def draw_pill(
+            anchor_x: float,
+            anchor_y: float,
+            text: str,
+            bg: QColor,
+            avoid_overlap: bool = False,
+            offset_x: float = 8.0,
+        ) -> QRectF:
             p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
             fm = p.fontMetrics()
             tw = fm.horizontalAdvance(text) + 12
-            th = 20
-            bx = anchor_x + 8
+            th = 20.0
+            bx = anchor_x + offset_x
             if bx + tw > plot_rect.right() - 4:
-                bx = anchor_x - tw - 8
+                bx = anchor_x - tw - offset_x
             bx = max(plot_rect.left() + 4, bx)
             by = max(plot_rect.top() + 6, min(plot_rect.bottom() - th - 4, anchor_y - th - 4))
             pill = QRectF(bx, by, tw, th)
+
+            if avoid_overlap and placed_pills:
+                step = th + 3.0
+                for _ in range(10):
+                    if not any(pill.intersects(r) for r in placed_pills):
+                        break
+                    next_y = pill.top() + step
+                    if next_y + th <= plot_rect.bottom() - 4:
+                        pill.moveTop(next_y)
+                    else:
+                        break
+                if any(pill.intersects(r) for r in placed_pills):
+                    pill.moveTop(by)
+                    for _ in range(10):
+                        if not any(pill.intersects(r) for r in placed_pills):
+                            break
+                        prev_y = pill.top() - step
+                        if prev_y >= plot_rect.top() + 6:
+                            pill.moveTop(prev_y)
+                        else:
+                            break
+
             p.fillRect(pill, bg)
             p.setPen(QColor("#FFFFFF"))
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+            placed_pills.append(pill)
+            return pill
+
+        # Resumo do acorde no canto superior esquerdo (quando modo Acordes ativo)
+        if self._chord_summary:
+            p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
+            fm = p.fontMetrics()
+            sum_text = f"Acorde: {self._chord_summary}"
+            tw = min(plot_rect.width() - 16, fm.horizontalAdvance(sum_text) + 16)
+            th = 22.0
+            sum_pill = QRectF(plot_rect.left() + 8, plot_rect.top() + 8, tw, th)
+            p.fillRect(sum_pill, QColor(91, 33, 182, 232))
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(sum_pill, Qt.AlignmentFlag.AlignCenter, sum_text)
+            placed_pills.append(sum_pill)
+
+        # Marcadores individuais de notas de acorde (violeta)
+        if self._chord_notes:
+            chord_line_pen = QPen(QColor(124, 58, 237, 170), 1.3, Qt.PenStyle.DashLine)
+            chord_dot_pen = QPen(QColor("#7C3AED"), 1.6)
+            chord_dot_brush = QBrush(QColor("#EDE9FE"))
+            for cf, cdb, clabel in self._chord_notes:
+                if math.isfinite(cf) and f_lo <= cf <= f_hi:
+                    cx = map_x(cf)
+                    cy = map_y(cdb) if math.isfinite(cdb) else (plot_rect.top() + 36)
+                    p.setPen(chord_line_pen)
+                    p.drawLine(QPointF(cx, plot_rect.top()), QPointF(cx, plot_rect.bottom()))
+                    p.setPen(chord_dot_pen)
+                    p.setBrush(chord_dot_brush)
+                    p.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
+                    if clabel:
+                        draw_pill(
+                            cx,
+                            cy,
+                            clabel,
+                            QColor(124, 58, 237, 230),
+                            avoid_overlap=True,
+                            offset_x=6.0,
+                        )
 
         if has_peak:
             pk_x = map_x(self._peak_freq)
@@ -540,9 +625,15 @@ class SpectrumPlotWidget(QWidget):
             p.drawEllipse(QPointF(pk_x, pk_y), 4.5, 4.5)
 
             if self._peak_label and not peak_matches_f0:
-                draw_pill(pk_x, pk_y, self._peak_label, QColor(220, 38, 38, 215))
+                draw_pill(
+                    pk_x,
+                    pk_y,
+                    self._peak_label,
+                    QColor(220, 38, 38, 215),
+                    avoid_overlap=bool(self._chord_notes or self._chord_summary),
+                )
 
-        # Linha e badge da fundamental harmônica (nota musical)
+        # Linha e badge da fundamental harmônica (nota musical monofônica)
         if has_fundamental:
             f0_x = map_x(self._fundamental_freq)
             p.setPen(QPen(QColor(5, 150, 105, 190), 1.4, Qt.PenStyle.DashLine))

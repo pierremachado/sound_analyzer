@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Testes automatizados do Song Analyzer (DSP, métricas, salvamento e GUI offscreen).
+"""Testes automatizados do Sound Analyzer (DSP, métricas, acordes, salvamento e GUI offscreen).
 
 Portado e expandido de `testOscilloscope.m` (pbl2-pds/tools/octave/tests).
 Execute na raiz do projeto:
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from mic_capture import save_audio_capture
+from sound_capture import save_audio_capture
 from src.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
     SUPPORTED_VIDEO_EXTENSIONS,
@@ -30,7 +30,12 @@ from src.audio import (
     load_audio_file,
 )
 from src.metrics import compute_audio_metrics, frequency_to_musical_note
-from src.spectral import compute_oscilloscope_spectrum, estimate_harmonic_pitch
+from src.spectral import (
+    compute_oscilloscope_spectrum,
+    estimate_chord_notes,
+    estimate_harmonic_pitch,
+    identify_chord_name,
+)
 from src.triggering import detect_signal_trigger, estimate_signal_period
 
 
@@ -181,10 +186,102 @@ def test_harmonic_pitch_low_notes_and_edge_cases() -> None:
     assert not estimate_harmonic_pitch(0.2 * rng.normal(size=n), fs).valid
 
 
+def test_chord_detection_polyphonic_and_naming() -> None:
+    """Detector de acordes deve separar notas com harmônicos e evitar fantasmas."""
+    fs = 44100.0
+    n = 4096
+    t = np.arange(n, dtype=np.float64) / fs
+
+    def midi_hz(m: int) -> float:
+        return 440.0 * (2.0 ** ((m - 69) / 12.0))
+
+    def synth_piano(
+        midi: int,
+        amp: float = 0.30,
+        harms: tuple[float, ...] = (1.0, 0.72, 0.45, 0.28, 0.16, 0.09),
+        seed: int = 0,
+    ) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        f0 = midi_hz(midi)
+        sig = np.zeros_like(t)
+        for h, ha in enumerate(harms, start=1):
+            sig += amp * ha * np.sin(2.0 * np.pi * h * f0 * t + rng.uniform(0.0, 2.0 * np.pi))
+        return sig
+
+    # 1. Tríade maior de piano: C4 + E4 + G4 -> C
+    c_maj = synth_piano(60, seed=60) + synth_piano(64, seed=64) + synth_piano(67, seed=67)
+    res_c = estimate_chord_notes(c_maj, fs)
+    assert res_c.valid
+    assert res_c.notes_text == "C4 + E4 + G4", f"Obtido: {res_c.formatted}"
+    assert res_c.chord_name == "C"
+    assert res_c.formatted == "C4 + E4 + G4 (C)"
+
+    # 2. Tríade menor: A3 + C4 + E4 -> Am
+    a_min = synth_piano(57, seed=57) + synth_piano(60, seed=60) + synth_piano(64, seed=64)
+    res_am = estimate_chord_notes(a_min, fs)
+    assert res_am.valid
+    assert res_am.formatted == "A3 + C4 + E4 (Am)", f"Obtido: {res_am.formatted}"
+
+    # 3. Tétrade com sétima: G3 + B3 + D4 + F4 -> G7
+    g7 = (
+        synth_piano(55, seed=55)
+        + synth_piano(59, seed=59)
+        + synth_piano(62, seed=62)
+        + synth_piano(65, seed=65)
+    )
+    res_g7 = estimate_chord_notes(g7, fs)
+    assert res_g7.valid
+    assert res_g7.formatted == "G3 + B3 + D4 + F4 (G7)", f"Obtido: {res_g7.formatted}"
+
+    # 4. Inversão: E4 + G4 + C5 -> C/E
+    c_inv = synth_piano(64, seed=64) + synth_piano(67, seed=67) + synth_piano(72, seed=72)
+    res_inv = estimate_chord_notes(c_inv, fs)
+    assert res_inv.valid
+    assert res_inv.formatted == "E4 + G4 + C5 (C/E)", f"Obtido: {res_inv.formatted}"
+
+    # 5. Power chord (quinta): C4 + G4 -> C5 (não deve gerar sub-oitava fantasma C3)
+    c5 = synth_piano(60, seed=60) + synth_piano(67, seed=67)
+    res_c5 = estimate_chord_notes(c5, fs)
+    assert res_c5.valid
+    assert res_c5.formatted == "C4 + G4 (C5)", f"Obtido: {res_c5.formatted}"
+
+    # 6. Nota única rica em harmônicos não deve virar falso acorde
+    single_c4 = synth_piano(60, amp=0.5, harms=(1.0, 0.85, 0.65, 0.45, 0.30, 0.18), seed=1)
+    res_single = estimate_chord_notes(single_c4, fs)
+    assert res_single.valid
+    assert res_single.notes_text == "C4", f"Falso acorde em nota única: {res_single.formatted}"
+    assert res_single.chord_name == ""
+
+    # 7. Oitava real C4 + C5 deve detectar ambas as notas
+    octave_c = synth_piano(60, amp=0.35, seed=10) + synth_piano(72, amp=0.35, seed=20)
+    res_oct = estimate_chord_notes(octave_c, fs)
+    assert res_oct.valid
+    assert res_oct.notes_text == "C4 + C5", f"Obtido: {res_oct.formatted}"
+
+    # 8. Desempate de nomeação por baixo (C6 vs Am7, Csus2 vs Gsus4)
+    assert identify_chord_name([60, 64, 67, 69]) == "C6"
+    assert identify_chord_name([57, 60, 64, 67]) == "Am7"
+    assert identify_chord_name([60, 62, 67]) == "Csus2"
+    assert identify_chord_name([55, 60, 62]) == "Gsus4"
+
+    # 9. Silêncio e ruído branco devem ser rejeitados
+    assert not estimate_chord_notes(np.zeros(n), fs).valid
+    rng = np.random.default_rng(77)
+    assert not estimate_chord_notes(0.2 * rng.normal(size=n), fs).valid
+
+
 def test_save_capture_and_gui_offscreen() -> None:
     fs = 44100.0
     t = np.arange(4096, dtype=np.float64) / fs
     sig = 0.5 * np.sin(2.0 * np.pi * 440.0 * t) + 0.15 * np.sin(2.0 * np.pi * 880.0 * t)
+    chord_sig = (
+        0.30 * np.sin(2.0 * np.pi * 261.6256 * t)
+        + 0.18 * np.sin(2.0 * np.pi * 523.2511 * t)
+        + 0.30 * np.sin(2.0 * np.pi * 329.6276 * t)
+        + 0.18 * np.sin(2.0 * np.pi * 659.2551 * t)
+        + 0.30 * np.sin(2.0 * np.pi * 391.9954 * t)
+        + 0.18 * np.sin(2.0 * np.pi * 783.9909 * t)
+    )
 
     with tempfile.TemporaryDirectory() as tmp:
         saved = save_audio_capture(sig, fs, data_dir=tmp, source_label="Synthetic Test")
@@ -195,19 +292,58 @@ def test_save_capture_and_gui_offscreen() -> None:
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from mic_oscilloscope import MicOscilloscopeWindow
+    from sound_oscilloscope import SoundOscilloscopeWindow
 
     app = QApplication.instance() or QApplication([])
-    win = MicOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False)
+    win = SoundOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False)
     win.process_frame(sig)
 
-    # Testa alternância entre escala linear e logarítmica + Peak Hold
+    # Toggles independentes de Pico e Nota afetam apenas o gráfico FFT (telemetria intacta)
+    assert win.chk_show_peak.isChecked()
+    assert win.chk_show_note.isChecked()
+    assert win.chk_show_note.isEnabled()
+    assert not win.chk_detect_chords.isChecked()
+
+    win.chk_show_peak.setChecked(False)
+    assert not win.fft_plot._show_peak
+    assert win.fft_plot._show_note
+    assert "PICO FFT" in win.txt_left.text()
+
+    win.chk_show_peak.setChecked(True)
+    win.chk_show_note.setChecked(False)
+    assert win.fft_plot._show_peak
+    assert not win.fft_plot._show_note
+    assert "NOTA (HARMÔNICOS)" in win.txt_left.text()
+
+    win.chk_show_note.setChecked(True)
+
+    # Modo Detectar Acordes: desabilita Mostrar Nota, oculta nota monofônica e exibe acorde
+    win.process_frame(chord_sig)
+    win.chk_detect_chords.setChecked(True)
+    assert not win.chk_show_note.isEnabled()
+    assert not win.fft_plot._show_note
+    assert win._chord is not None and win._chord.valid
+    assert win._chord.formatted == "C4 + E4 + G4 (C)"
+    assert win.fft_plot._chord_summary == "C4 + E4 + G4 (C)"
+    assert "ACORDE (NOTAS)" in win.txt_left.text()
+    assert "C4 + E4 + G4 (C)" in win.txt_left.text()
+
+    # Testa alternância entre escala linear e logarítmica + Peak Hold com Acordes ativo
     win.chk_peak_hold.setChecked(True)
     win.cmb_fft_mode.setCurrentIndex(4)  # Log (20 Hz - 20 kHz)
-    win.process_frame(sig)
+    win.process_frame(chord_sig)
 
     pm = win.grab()
     assert pm.width() > 0 and pm.height() > 0
+
+    # Desligar Acordes reabilita Mostrar Nota e restaura marcação monofônica
+    win.chk_detect_chords.setChecked(False)
+    assert win.chk_show_note.isEnabled()
+    assert win.chk_show_note.isChecked()
+    assert win.fft_plot._show_note
+    assert win.fft_plot._chord_summary == ""
+    assert "ACORDE (NOTAS)" not in win.txt_left.text()
+
     win.close()
     app.processEvents()
 
@@ -316,10 +452,10 @@ def test_audio_file_player_wav_mp3_and_gui() -> None:
         import os
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
-        from mic_oscilloscope import MicOscilloscopeWindow
+        from sound_oscilloscope import SoundOscilloscopeWindow
 
         app = QApplication.instance() or QApplication([])
-        win = MicOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False)
+        win = SoundOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False)
         win.open_audio_file(wav_path, auto_play=False, enable_audio_output=False)
         assert win.player is not None
         assert not win.player_bar.isHidden()
@@ -415,7 +551,7 @@ def test_audio_file_player_wav_mp3_and_gui() -> None:
             win.video_dock.pip_toggled.disconnect(pip_events.append)
 
             # Regressão: sample_rate inicial diferente de 44100 atualiza rótulo Nyquist no startup
-            win48 = MicOscilloscopeWindow(sample_rate=48000, fft_size=4096, auto_start_audio=False)
+            win48 = SoundOscilloscopeWindow(sample_rate=48000, fft_size=4096, auto_start_audio=False)
             assert "24.00 kHz" in win48.cmb_fft_mode.itemText(3)
             win48.close()
 
@@ -449,9 +585,10 @@ def main() -> None:
     test_spectrum_scaling_and_parabolic_peak()
     test_audio_metrics_and_musical_notes()
     test_harmonic_pitch_low_notes_and_edge_cases()
+    test_chord_detection_polyphonic_and_naming()
     test_save_capture_and_gui_offscreen()
     test_audio_file_player_wav_mp3_and_gui()
-    print("Todos os testes do Song Analyzer passaram com sucesso!")
+    print("Todos os testes do Sound Analyzer passaram com sucesso!")
 
 
 if __name__ == "__main__":
