@@ -57,7 +57,7 @@ class WaveformPlotWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(420, 260)
+        self.setMinimumSize(220, 150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._t_ms = np.zeros(2, dtype=np.float64)
@@ -103,7 +103,12 @@ class WaveformPlotWidget(QWidget):
         p.setPen(QPen(QColor("#D0D7E2"), 1.0))
         p.drawRect(0, 0, w - 1, h - 1)
 
-        margin_l, margin_r, margin_t, margin_b = 62, 20, 34, 42
+        compact = w < 460
+        short_h = h < 210
+        margin_l = 48 if compact else 62
+        margin_r = 12 if compact else 20
+        margin_t = 28 if compact else 34
+        margin_b = 36 if compact else 42
         plot_rect = QRectF(
             margin_l,
             margin_t,
@@ -115,13 +120,18 @@ class WaveformPlotWidget(QWidget):
         p.fillRect(plot_rect, QColor("#FAFBFD"))
 
         # Título
-        title_font = QFont("Sans", 10, QFont.Weight.Bold)
+        title_font = QFont("Sans", 9 if compact else 10, QFont.Weight.Bold)
         p.setFont(title_font)
         p.setPen(QColor("#1A2332"))
+        wave_title = (
+            "Forma de Onda (Trigger Auto)"
+            if compact
+            else "Forma de Onda no Tempo (Alinhada por Trigger Auto)"
+        )
         p.drawText(
-            QRectF(margin_l, 4, plot_rect.width(), 24),
+            QRectF(margin_l, 3, plot_rect.width(), margin_t - 6),
             Qt.AlignmentFlag.AlignCenter,
-            "Forma de Onda no Tempo (Alinhada por Trigger Auto)",
+            wave_title,
         )
 
         def map_x(val_ms: float) -> float:
@@ -133,53 +143,60 @@ class WaveformPlotWidget(QWidget):
             return plot_rect.bottom() - frac * plot_rect.height()
 
         # Grade e ticks
-        tick_font = QFont("Sans", 8)
+        tick_font = QFont("Sans", 7 if compact else 8)
         p.setFont(tick_font)
         grid_pen = QPen(QColor("#E3E8F0"), 1.0, Qt.PenStyle.SolidLine)
         axis_text_color = QColor("#4A5568")
 
-        y_ticks = [-1.0, -0.5, 0.0, 0.5, 1.0]
+        y_ticks = [-1.0, 0.0, 1.0] if short_h else [-1.0, -0.5, 0.0, 0.5, 1.0]
         for yt in y_ticks:
             py = map_y(yt)
             p.setPen(QPen(QColor("#CBD5E1"), 1.0) if yt == 0.0 else grid_pen)
             p.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
             p.setPen(axis_text_color)
             p.drawText(
-                QRectF(4, py - 9, margin_l - 10, 18),
+                QRectF(4, py - 9, margin_l - 8, 18),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 f"{yt:+.1f}",
             )
 
-        x_ticks = _nice_ticks(self._x_min_ms, self._x_max_ms, target_count=7)
+        x_ticks = _nice_ticks(
+            self._x_min_ms,
+            self._x_max_ms,
+            target_count=4 if compact else 7,
+        )
+        last_tick_right = -1e9
         for xt in x_ticks:
             px = map_x(xt)
             if plot_rect.left() - 1 <= px <= plot_rect.right() + 1:
                 p.setPen(grid_pen)
                 p.drawLine(QPointF(px, plot_rect.top()), QPointF(px, plot_rect.bottom()))
-                p.setPen(axis_text_color)
                 lbl = f"{xt:.1f}" if (self._x_max_ms - self._x_min_ms) < 10.0 else f"{xt:.0f}"
-                p.drawText(
-                    QRectF(px - 28, plot_rect.bottom() + 4, 56, 16),
-                    Qt.AlignmentFlag.AlignCenter,
-                    lbl,
-                )
+                if px - 20 > last_tick_right:
+                    p.setPen(axis_text_color)
+                    p.drawText(
+                        QRectF(px - 24, plot_rect.bottom() + 3, 48, 15),
+                        Qt.AlignmentFlag.AlignCenter,
+                        lbl,
+                    )
+                    last_tick_right = px + 20
 
         # Rótulos dos eixos
         label_font = QFont("Sans", 8, QFont.Weight.DemiBold)
         p.setFont(label_font)
         p.setPen(QColor("#2D3748"))
         p.drawText(
-            QRectF(plot_rect.left(), h - 20, plot_rect.width(), 18),
+            QRectF(plot_rect.left(), h - 18, plot_rect.width(), 16),
             Qt.AlignmentFlag.AlignCenter,
-            "Tempo após Trigger (ms)",
+            "Tempo (ms)" if compact else "Tempo após Trigger (ms)",
         )
         p.save()
-        p.translate(16, plot_rect.center().y())
+        p.translate(12 if compact else 16, plot_rect.center().y())
         p.rotate(-90)
         p.drawText(
             QRectF(-plot_rect.height() / 2, -10, plot_rect.height(), 20),
             Qt.AlignmentFlag.AlignCenter,
-            "Amplitude Normalizada",
+            "Amplitude" if (compact or short_h) else "Amplitude Normalizada",
         )
         p.restore()
 
@@ -240,23 +257,24 @@ class WaveformPlotWidget(QWidget):
         p.setPen(QPen(QColor("#94A3B8"), 1.0))
         p.drawRect(plot_rect)
 
-        # Legenda compacta no canto superior direito
-        leg_w, leg_h = 148, 38
-        leg_rect = QRectF(plot_rect.right() - leg_w - 8, plot_rect.top() + 8, leg_w, leg_h)
-        p.fillRect(leg_rect, QColor(255, 255, 255, 225))
-        p.setPen(QPen(QColor("#CBD5E1"), 1.0))
-        p.drawRect(leg_rect)
+        # Legenda compacta no canto superior direito (oculta em cards muito estreitos/baixos)
+        if plot_rect.width() >= 260 and plot_rect.height() >= 110:
+            leg_w, leg_h = 148, 38
+            leg_rect = QRectF(plot_rect.right() - leg_w - 8, plot_rect.top() + 8, leg_w, leg_h)
+            p.fillRect(leg_rect, QColor(255, 255, 255, 225))
+            p.setPen(QPen(QColor("#CBD5E1"), 1.0))
+            p.drawRect(leg_rect)
 
-        p.setFont(QFont("Sans", 8))
-        p.setPen(QPen(QColor("#0D4CD9"), 2.0))
-        p.drawLine(QPointF(leg_rect.left() + 8, leg_rect.top() + 12), QPointF(leg_rect.left() + 26, leg_rect.top() + 12))
-        p.setPen(QColor("#1E293B"))
-        p.drawText(QRectF(leg_rect.left() + 32, leg_rect.top() + 4, 112, 16), Qt.AlignmentFlag.AlignVCenter, "Sinal de Áudio")
+            p.setFont(QFont("Sans", 8))
+            p.setPen(QPen(QColor("#0D4CD9"), 2.0))
+            p.drawLine(QPointF(leg_rect.left() + 8, leg_rect.top() + 12), QPointF(leg_rect.left() + 26, leg_rect.top() + 12))
+            p.setPen(QColor("#1E293B"))
+            p.drawText(QRectF(leg_rect.left() + 32, leg_rect.top() + 4, 112, 16), Qt.AlignmentFlag.AlignVCenter, "Sinal de Áudio")
 
-        p.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DotLine))
-        p.drawLine(QPointF(leg_rect.left() + 8, leg_rect.top() + 28), QPointF(leg_rect.left() + 26, leg_rect.top() + 28))
-        p.setPen(QColor("#1E293B"))
-        p.drawText(QRectF(leg_rect.left() + 32, leg_rect.top() + 20, 112, 16), Qt.AlignmentFlag.AlignVCenter, "Nível de Trigger")
+            p.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(leg_rect.left() + 8, leg_rect.top() + 28), QPointF(leg_rect.left() + 26, leg_rect.top() + 28))
+            p.setPen(QColor("#1E293B"))
+            p.drawText(QRectF(leg_rect.left() + 32, leg_rect.top() + 20, 112, 16), Qt.AlignmentFlag.AlignVCenter, "Nível de Trigger")
 
         # Badge de Clipping
         if self._is_clipping:
@@ -272,7 +290,7 @@ class SpectrumPlotWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(360, 260)
+        self.setMinimumSize(220, 160)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._freqs = np.array([0.0, 1.0], dtype=np.float64)
@@ -350,7 +368,12 @@ class SpectrumPlotWidget(QWidget):
         p.setPen(QPen(QColor("#D0D7E2"), 1.0))
         p.drawRect(0, 0, w - 1, h - 1)
 
-        margin_l, margin_r, margin_t, margin_b = 58, 20, 34, 42
+        compact = w < 460
+        short_h = h < 210
+        margin_l = 46 if compact else 58
+        margin_r = 12 if compact else 20
+        margin_t = 28 if compact else 34
+        margin_b = 36 if compact else 42
         plot_rect = QRectF(
             margin_l,
             margin_t,
@@ -360,13 +383,18 @@ class SpectrumPlotWidget(QWidget):
         p.fillRect(plot_rect, QColor("#FAFBFD"))
 
         # Título
-        p.setFont(QFont("Sans", 10, QFont.Weight.Bold))
+        p.setFont(QFont("Sans", 9 if compact else 10, QFont.Weight.Bold))
         p.setPen(QColor("#1A2332"))
-        scale_tag = "Escala Log" if self._log_scale else "Escala Linear"
+        scale_tag = "Log" if (compact and self._log_scale) else ("Linear" if compact else ("Escala Log" if self._log_scale else "Escala Linear"))
+        fft_title = (
+            f"Espectro FFT (dBFS · {scale_tag})"
+            if compact
+            else f"Espectro de Magnitude FFT (dBFS · {scale_tag})"
+        )
         p.drawText(
-            QRectF(margin_l, 4, plot_rect.width(), 24),
+            QRectF(margin_l, 3, plot_rect.width(), margin_t - 6),
             Qt.AlignmentFlag.AlignCenter,
-            f"Espectro de Magnitude FFT (dBFS · {scale_tag})",
+            fft_title,
         )
 
         f_lo = max(20.0, self._f_min) if self._log_scale else max(0.0, self._f_min)
@@ -388,17 +416,18 @@ class SpectrumPlotWidget(QWidget):
             return plot_rect.bottom() - frac * plot_rect.height()
 
         # Grade e ticks
-        p.setFont(QFont("Sans", 8))
+        p.setFont(QFont("Sans", 7 if compact else 8))
         grid_pen = QPen(QColor("#E3E8F0"), 1.0)
         axis_text_color = QColor("#4A5568")
 
-        for yt in (-120, -100, -80, -60, -40, -20, 0):
+        y_ticks = (-120, -80, -40, 0) if short_h else (-120, -100, -80, -60, -40, -20, 0)
+        for yt in y_ticks:
             py = map_y(float(yt))
             p.setPen(QPen(QColor("#CBD5E1"), 1.0) if yt == 0 else grid_pen)
             p.drawLine(QPointF(plot_rect.left(), py), QPointF(plot_rect.right(), py))
             p.setPen(axis_text_color)
             p.drawText(
-                QRectF(4, py - 9, margin_l - 10, 18),
+                QRectF(4, py - 9, margin_l - 8, 18),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 f"{yt}",
             )
@@ -409,35 +438,41 @@ class SpectrumPlotWidget(QWidget):
                 if f_lo <= f <= f_hi
             ]
         else:
-            x_ticks = _nice_ticks(f_lo, f_hi, target_count=6)
+            x_ticks = _nice_ticks(f_lo, f_hi, target_count=4 if compact else 6)
 
+        fm_tick = p.fontMetrics()
+        last_tick_right = -1e9
         for xt in x_ticks:
             px = map_x(float(xt))
             if plot_rect.left() - 1 <= px <= plot_rect.right() + 1:
                 p.setPen(grid_pen)
                 p.drawLine(QPointF(px, plot_rect.top()), QPointF(px, plot_rect.bottom()))
-                p.setPen(axis_text_color)
-                p.drawText(
-                    QRectF(px - 26, plot_rect.bottom() + 4, 52, 16),
-                    Qt.AlignmentFlag.AlignCenter,
-                    _format_freq_label(float(xt)),
-                )
+                lbl = _format_freq_label(float(xt))
+                half_w = max(14.0, fm_tick.horizontalAdvance(lbl) * 0.5 + 4.0)
+                if px - half_w >= last_tick_right:
+                    p.setPen(axis_text_color)
+                    p.drawText(
+                        QRectF(px - 26, plot_rect.bottom() + 3, 52, 15),
+                        Qt.AlignmentFlag.AlignCenter,
+                        lbl,
+                    )
+                    last_tick_right = px + half_w
 
         # Rótulos dos eixos
         p.setFont(QFont("Sans", 8, QFont.Weight.DemiBold))
         p.setPen(QColor("#2D3748"))
         p.drawText(
-            QRectF(plot_rect.left(), h - 20, plot_rect.width(), 18),
+            QRectF(plot_rect.left(), h - 18, plot_rect.width(), 16),
             Qt.AlignmentFlag.AlignCenter,
             "Frequência (Hz)",
         )
         p.save()
-        p.translate(16, plot_rect.center().y())
+        p.translate(12 if compact else 16, plot_rect.center().y())
         p.rotate(-90)
         p.drawText(
             QRectF(-plot_rect.height() / 2, -10, plot_rect.height(), 20),
             Qt.AlignmentFlag.AlignCenter,
-            "Magnitude (dBFS)",
+            "dBFS" if short_h else "Magnitude (dBFS)",
         )
         p.restore()
 
@@ -595,12 +630,14 @@ class SpectrumPlotWidget(QWidget):
             p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
             fm = p.fontMetrics()
             sum_text = f"Acorde: {self._chord_summary}"
-            tw = min(plot_rect.width() - 16, fm.horizontalAdvance(sum_text) + 16)
+            max_tw = max(40.0, plot_rect.width() - 16)
+            elided = fm.elidedText(sum_text, Qt.TextElideMode.ElideRight, int(max_tw - 14))
+            tw = min(max_tw, fm.horizontalAdvance(elided) + 16)
             th = 22.0
             sum_pill = QRectF(plot_rect.left() + 8, plot_rect.top() + 8, tw, th)
             p.fillRect(sum_pill, QColor(91, 33, 182, 232))
             p.setPen(QColor("#FFFFFF"))
-            p.drawText(sum_pill, Qt.AlignmentFlag.AlignCenter, sum_text)
+            p.drawText(sum_pill, Qt.AlignmentFlag.AlignCenter, elided)
             placed_pills.append(sum_pill)
 
         # Marcadores individuais de notas de acorde (violeta)

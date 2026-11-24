@@ -670,6 +670,104 @@ def test_modular_pipeline_and_lite_profiles() -> None:
     app.processEvents()
 
 
+def test_responsive_layout_and_telemetry_toggle() -> None:
+    """Layout responsivo deve adaptar barras, splitter e telemetria para 25%, 50%, 75% e 100%."""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QBoxLayout
+    from sound_oscilloscope import SoundOscilloscopeWindow
+    from src.ui import LayoutTier, classify_layout_tier
+
+    assert classify_layout_tier(480) == LayoutTier.COMPACT
+    assert classify_layout_tier(960) == LayoutTier.MEDIUM
+    assert classify_layout_tier(1280) == LayoutTier.WIDE
+    assert classify_layout_tier(1920) == LayoutTier.FULL
+
+    app = QApplication.instance() or QApplication([])
+    win = SoundOscilloscopeWindow(sample_rate=44100, fft_size=4096, auto_start_audio=False, profile="full")
+
+    # Telemetria oculta por padrão, ativável sob demanda
+    assert not win.btn_toggle_telemetry.isChecked()
+    assert win.telemetry_panel.isHidden()
+
+    fs = 44100.0
+    t = np.arange(4096, dtype=np.float64) / fs
+    sig = 0.5 * np.sin(2.0 * np.pi * 440.0 * t) + 0.15 * np.sin(2.0 * np.pi * 880.0 * t)
+    win.process_frame(sig)
+    win.show()
+
+    def assert_no_sibling_overlap(widgets: list) -> None:
+        vis = [w for w in widgets if w.isVisible()]
+        for i in range(len(vis)):
+            gi = vis[i].geometry()
+            assert gi.width() > 0 and gi.height() > 0
+            for j in range(i + 1, len(vis)):
+                gj = vis[j].geometry()
+                assert not gi.intersects(gj), (
+                    f"Sobreposição detectada entre {vis[i].objectName() or vis[i].__class__.__name__} "
+                    f"{gi} e {vis[j].objectName() or vis[j].__class__.__name__} {gj}"
+                )
+
+    scenarios = [
+        (480, 960, LayoutTier.COMPACT, Qt.Orientation.Vertical, QBoxLayout.Direction.TopToBottom, QBoxLayout.Direction.TopToBottom),
+        (960, 1000, LayoutTier.MEDIUM, Qt.Orientation.Vertical, QBoxLayout.Direction.TopToBottom, QBoxLayout.Direction.LeftToRight),
+        (1440, 1000, LayoutTier.FULL, Qt.Orientation.Horizontal, QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.LeftToRight),
+        (1200, 900, LayoutTier.WIDE, Qt.Orientation.Horizontal, QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.LeftToRight),
+    ]
+
+    for w, h, expected_tier, expected_split, expected_bar_dir, expected_tel_dir in scenarios:
+        win.resize(w, h)
+        app.processEvents()
+        app.processEvents()
+
+        assert win._layout_tier == expected_tier
+        assert win.main_splitter.orientation() == expected_split
+        assert win.top_bar_layout.direction() == expected_bar_dir
+        assert win.bottom_layout.direction() == expected_bar_dir
+
+        # Verifica zero sobreposição e limites dentro da janela em cada barra
+        assert_no_sibling_overlap([win.lbl_src, win.cmb_source, win.btn_refresh_src, win.btn_open_file])
+        assert_no_sibling_overlap([win.lbl_fft_mode, win.cmb_fft_mode, win.lbl_fft_size, win.cmb_fft_size])
+        assert_no_sibling_overlap([
+            win._profile_group,
+            win.lbl_fft_opts,
+            win.chk_show_peak,
+            win.chk_show_note,
+            win.chk_detect_chords,
+            win._trailing_opts_group,
+        ])
+        assert_no_sibling_overlap([win.btn_pause, win.btn_save])
+        assert win.actions_container.mapTo(win, win.btn_save.geometry().bottomRight()).x() <= w
+
+        # Abre telemetria e valida colunas (1 coluna em 25%, 2 colunas em >= 820px)
+        win.btn_toggle_telemetry.setChecked(True)
+        app.processEvents()
+        assert not win.telemetry_panel.isHidden()
+        assert win.telemetry_cols.direction() == expected_tel_dir
+        assert_no_sibling_overlap([win.txt_left, win.txt_right])
+
+        # Fecha pelo botão × do painel escuro
+        win.btn_hide_telemetry.click()
+        app.processEvents()
+        assert win.telemetry_panel.isHidden()
+        assert not win.btn_toggle_telemetry.isChecked()
+
+    # Em modo compacto + Só FFT, sliders desabilitados de Zoom/Pan são ocultados
+    win.resize(480, 960)
+    app.processEvents()
+    win.apply_profile("fft_only")
+    app.processEvents()
+    assert win.zoom_pan_container.isHidden()
+
+    win.apply_profile("full")
+    app.processEvents()
+    assert not win.zoom_pan_container.isHidden()
+
+    win.close()
+    app.processEvents()
+
+
 def main() -> None:
     test_trigger_and_period_sine_440hz()
     test_period_complex_harmonic_tone()
@@ -678,6 +776,7 @@ def main() -> None:
     test_harmonic_pitch_low_notes_and_edge_cases()
     test_chord_detection_polyphonic_and_naming()
     test_modular_pipeline_and_lite_profiles()
+    test_responsive_layout_and_telemetry_toggle()
     test_save_capture_and_gui_offscreen()
     test_audio_file_player_wav_mp3_and_gui()
     print("Todos os testes do Sound Analyzer passaram com sucesso!")

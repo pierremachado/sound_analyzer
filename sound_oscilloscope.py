@@ -23,9 +23,10 @@ import time
 from typing import Optional
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -81,7 +82,16 @@ from src.spectral import (
     estimate_harmonic_pitch,
 )
 from src.triggering import PeriodResult, TriggerResult
-from src.ui import SpectrumPlotWidget, VideoDockWidget, WaveformPlotWidget
+from src.ui import (
+    ElidedLabel,
+    FlowLayout,
+    LayoutTier,
+    SpectrumPlotWidget,
+    VideoDockWidget,
+    WaveformPlotWidget,
+    classify_layout_tier,
+    make_control_group,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -115,6 +125,7 @@ class SoundOscilloscopeWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle("Sound Analyzer — Osciloscópio Digital & Analisador FFT em Tempo Real")
+        self.setMinimumSize(360, 420)
         self.resize(1280, 740)
         self.setStyleSheet(
             """
@@ -135,7 +146,7 @@ class SoundOscilloscopeWindow(QMainWindow):
                 border-radius: 6px;
             }
             QComboBox, QPushButton {
-                padding: 4px 10px;
+                padding: 4px 9px;
                 border: 1px solid #CBD5E1;
                 border-radius: 4px;
                 background-color: #FFFFFF;
@@ -175,6 +186,12 @@ class SoundOscilloscopeWindow(QMainWindow):
             QPushButton#btnOpenFile:hover {
                 background-color: #0B3FB8;
             }
+            QPushButton#btnTelemetry:checked {
+                background-color: #1E293B;
+                color: #F8FAFC;
+                border-color: #0F172A;
+                font-weight: 600;
+            }
             QFrame#playerBar {
                 background-color: #E8EEF9;
                 border: 1px solid #BFD0EC;
@@ -185,7 +202,6 @@ class SoundOscilloscopeWindow(QMainWindow):
                 color: #FFFFFF;
                 border-color: #0A3BA8;
                 font-weight: bold;
-                min-width: 96px;
             }
             QPushButton#btnPlayPause:hover {
                 background-color: #0B3FB8;
@@ -204,6 +220,19 @@ class SoundOscilloscopeWindow(QMainWindow):
                 background-color: #1A1F29;
                 border: 1px solid #2D3748;
                 border-radius: 6px;
+            }
+            QPushButton#btnHideTelemetry {
+                background-color: #2D3748;
+                color: #CBD5E1;
+                border: 1px solid #475569;
+                border-radius: 3px;
+                padding: 0px 4px;
+                font-size: 11px;
+                font-weight: bold;
+            }
+            QPushButton#btnHideTelemetry:hover {
+                background-color: #475569;
+                color: #FFFFFF;
             }
             """
         )
@@ -244,6 +273,11 @@ class SoundOscilloscopeWindow(QMainWindow):
         self._metrics: Optional[AudioMetrics] = None
         self._peak_hold_dbfs: Optional[np.ndarray] = None
         self._status_flash_text = ""
+        self._save_flash_active = False
+        self._full_track_label = ""
+        self._layout_tier: Optional[LayoutTier] = None
+        self._telemetry_single_col: Optional[bool] = None
+        self._splitter_vertical: Optional[bool] = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(UI_REFRESH_MS)
@@ -261,18 +295,29 @@ class SoundOscilloscopeWindow(QMainWindow):
         central = QWidget(self)
         central.setObjectName("central")
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(14, 10, 14, 10)
-        root.setSpacing(10)
+        self.root_layout = QVBoxLayout(central)
+        self.root_layout.setContentsMargins(14, 10, 14, 10)
+        self.root_layout.setSpacing(10)
 
         # --- 1. BARRA SUPERIOR (FONTE DE ÁUDIO, FAIXA FFT, TAMANHO FFT) ---
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(8)
+        self.top_bar_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.top_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self.top_bar_layout.setSpacing(8)
 
-        lbl_src = QLabel("Entrada de Áudio:")
-        lbl_src.setStyleSheet("font-weight: 600;")
+        self.top_source_container = QWidget()
+        self.top_source_layout = QHBoxLayout(self.top_source_container)
+        self.top_source_layout.setContentsMargins(0, 0, 0, 0)
+        self.top_source_layout.setSpacing(6)
+
+        self.lbl_src = QLabel("Entrada de Áudio:")
+        self.lbl_src.setStyleSheet("font-weight: 600;")
         self.cmb_source = QComboBox()
-        self.cmb_source.setMinimumWidth(280)
+        self.cmb_source.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_source.setMinimumContentsLength(8)
+        self.cmb_source.setMinimumWidth(90)
+        self.cmb_source.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cmb_source.currentIndexChanged.connect(self._on_source_changed)
 
         self.btn_refresh_src = QPushButton("Atualizar")
@@ -286,43 +331,69 @@ class SoundOscilloscopeWindow(QMainWindow):
         )
         self.btn_open_file.clicked.connect(self._on_open_file_dialog)
 
-        lbl_fft_mode = QLabel("Faixa FFT:")
-        lbl_fft_mode.setStyleSheet("font-weight: 600; margin-left: 8px;")
+        self.top_source_layout.addWidget(self.lbl_src)
+        self.top_source_layout.addWidget(self.cmb_source, 1)
+        self.top_source_layout.addWidget(self.btn_refresh_src)
+        self.top_source_layout.addWidget(self.btn_open_file)
+
+        self.top_fft_container = QWidget()
+        self.top_fft_layout = QHBoxLayout(self.top_fft_container)
+        self.top_fft_layout.setContentsMargins(0, 0, 0, 0)
+        self.top_fft_layout.setSpacing(6)
+
+        self.lbl_fft_mode = QLabel("Faixa FFT:")
+        self.lbl_fft_mode.setStyleSheet("font-weight: 600;")
         self.cmb_fft_mode = QComboBox()
+        self.cmb_fft_mode.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_fft_mode.setMinimumContentsLength(14)
+        self.cmb_fft_mode.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         for label, _, _, _ in FFT_VIEW_MODES:
             self.cmb_fft_mode.addItem(label)
         self.cmb_fft_mode.setCurrentIndex(1)  # 0 - 5 kHz por padrão
         self.cmb_fft_mode.currentIndexChanged.connect(self._redraw_current_frame)
 
-        lbl_fft_size = QLabel("Bloco FFT:")
-        lbl_fft_size.setStyleSheet("font-weight: 600; margin-left: 8px;")
+        self.lbl_fft_size = QLabel("Bloco FFT:")
+        self.lbl_fft_size.setStyleSheet("font-weight: 600;")
         self.cmb_fft_size = QComboBox()
+        self.cmb_fft_size.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_fft_size.setMinimumContentsLength(7)
         for sz in (2048, 4096, 8192):
             self.cmb_fft_size.addItem(f"{sz} am.", sz)
         idx_sz = self.cmb_fft_size.findData(self.fft_size)
         self.cmb_fft_size.setCurrentIndex(idx_sz if idx_sz >= 0 else 1)
         self.cmb_fft_size.currentIndexChanged.connect(self._on_fft_size_changed)
 
-        top_bar.addWidget(lbl_src)
-        top_bar.addWidget(self.cmb_source, 1)
-        top_bar.addWidget(self.btn_refresh_src)
-        top_bar.addWidget(self.btn_open_file)
-        top_bar.addWidget(lbl_fft_mode)
-        top_bar.addWidget(self.cmb_fft_mode)
-        top_bar.addWidget(lbl_fft_size)
-        top_bar.addWidget(self.cmb_fft_size)
-        root.addLayout(top_bar)
+        self.top_fft_layout.addWidget(self.lbl_fft_mode)
+        self.top_fft_layout.addWidget(self.cmb_fft_mode, 1)
+        self.top_fft_layout.addWidget(self.lbl_fft_size)
+        self.top_fft_layout.addWidget(self.cmb_fft_size)
 
-        # --- 1.2 BARRA DE OPÇÕES DO ESPECTRO FFT (PERFIL, PICO, NOTA, ACORDES, PEAK HOLD) ---
-        fft_opts_frame = QFrame()
-        fft_opts_frame.setObjectName("fftOptionsBar")
-        fft_opts = QHBoxLayout(fft_opts_frame)
-        fft_opts.setContentsMargins(10, 5, 10, 5)
-        fft_opts.setSpacing(10)
+        self.top_bar_layout.addWidget(self.top_source_container, 1)
+        self.top_bar_layout.addWidget(self.top_fft_container, 0)
+        self.root_layout.addLayout(self.top_bar_layout)
 
-        lbl_profile = QLabel("Modo:")
-        lbl_profile.setStyleSheet("font-weight: 600;")
+        # --- 1.2 BARRA DE OPÇÕES DO ESPECTRO FFT (PERFIL, PICO, NOTA, ACORDES, PEAK HOLD, TELEMETRIA) ---
+        self.fft_opts_frame = QFrame()
+        self.fft_opts_frame.setObjectName("fftOptionsBar")
+        self.fft_opts_layout = FlowLayout(
+            self.fft_opts_frame,
+            h_spacing=10,
+            v_spacing=5,
+            align_last_right_on_single_row=True,
+        )
+        self.fft_opts_layout.setContentsMargins(10, 5, 10, 5)
+
+        self.lbl_profile = QLabel("Modo:")
+        self.lbl_profile.setStyleSheet("font-weight: 600;")
         self.cmb_profile = QComboBox()
+        self.cmb_profile.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_profile.setMinimumContentsLength(12)
         for key in PROFILE_ORDER:
             prof = PERFORMANCE_PROFILES[key]
             self.cmb_profile.addItem(prof.label, prof.key)
@@ -332,8 +403,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         )
         self.cmb_profile.currentIndexChanged.connect(self._on_profile_changed)
 
-        lbl_fft_opts = QLabel("Marcações FFT:")
-        lbl_fft_opts.setStyleSheet("font-weight: 600; margin-left: 6px;")
+        self.lbl_fft_opts = QLabel("Marcações FFT:")
+        self.lbl_fft_opts.setStyleSheet("font-weight: 600;")
 
         self.chk_show_peak = QCheckBox("Mostrar Pico")
         self.chk_show_peak.setChecked(True)
@@ -363,23 +434,56 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.btn_reset_peak = QPushButton("Zerar Pico")
         self.btn_reset_peak.clicked.connect(self._reset_peak_hold)
 
-        fft_opts.addWidget(lbl_profile)
-        fft_opts.addWidget(self.cmb_profile)
-        fft_opts.addWidget(lbl_fft_opts)
-        fft_opts.addWidget(self.chk_show_peak)
-        fft_opts.addWidget(self.chk_show_note)
-        fft_opts.addWidget(self.chk_detect_chords)
-        fft_opts.addStretch(1)
-        fft_opts.addWidget(self.chk_peak_hold)
-        fft_opts.addWidget(self.btn_reset_peak)
-        root.addWidget(fft_opts_frame)
+        self.btn_toggle_telemetry = QPushButton("Telemetria")
+        self.btn_toggle_telemetry.setObjectName("btnTelemetry")
+        self.btn_toggle_telemetry.setCheckable(True)
+        self.btn_toggle_telemetry.setChecked(False)
+        self.btn_toggle_telemetry.setToolTip(
+            "Exibe ou oculta o painel detalhado de telemetria de áudio em tempo real"
+        )
+        self.btn_toggle_telemetry.toggled.connect(self._on_telemetry_toggled)
 
-        # --- 1.5 BARRA DO PLAYER DE ARQUIVO (.WAV / .MP3) ---
+        self._profile_group = make_control_group(self.lbl_profile, self.cmb_profile, spacing=6)
+        self._trailing_opts_group = make_control_group(
+            self.chk_peak_hold,
+            self.btn_reset_peak,
+            self.btn_toggle_telemetry,
+            spacing=8,
+        )
+
+        self.fft_opts_layout.addWidget(self._profile_group)
+        self.fft_opts_layout.addWidget(self.lbl_fft_opts)
+        self.fft_opts_layout.addWidget(self.chk_show_peak)
+        self.fft_opts_layout.addWidget(self.chk_show_note)
+        self.fft_opts_layout.addWidget(self.chk_detect_chords)
+        self.fft_opts_layout.addWidget(self._trailing_opts_group)
+        self.root_layout.addWidget(self.fft_opts_frame)
+
+        # --- 1.5 BARRA DO PLAYER DE ARQUIVO (.WAV / .MP3 / VÍDEO) ---
         self.player_bar = QFrame()
         self.player_bar.setObjectName("playerBar")
-        p_layout = QHBoxLayout(self.player_bar)
-        p_layout.setContentsMargins(10, 6, 10, 6)
-        p_layout.setSpacing(8)
+        self.player_rows_layout = QVBoxLayout(self.player_bar)
+        self.player_rows_layout.setContentsMargins(10, 6, 10, 6)
+        self.player_rows_layout.setSpacing(6)
+
+        self._player_row_1 = QWidget()
+        self._player_row_1_layout = QHBoxLayout(self._player_row_1)
+        self._player_row_1_layout.setContentsMargins(0, 0, 0, 0)
+        self._player_row_1_layout.setSpacing(6)
+
+        self._player_row_2 = QWidget()
+        self._player_row_2_layout = QHBoxLayout(self._player_row_2)
+        self._player_row_2_layout.setContentsMargins(0, 0, 0, 0)
+        self._player_row_2_layout.setSpacing(6)
+
+        self._player_row_3 = QWidget()
+        self._player_row_3_layout = QHBoxLayout(self._player_row_3)
+        self._player_row_3_layout.setContentsMargins(0, 0, 0, 0)
+        self._player_row_3_layout.setSpacing(6)
+
+        self.player_rows_layout.addWidget(self._player_row_1)
+        self.player_rows_layout.addWidget(self._player_row_2)
+        self.player_rows_layout.addWidget(self._player_row_3)
 
         self.btn_play_pause = QPushButton("▶ Tocar")
         self.btn_play_pause.setObjectName("btnPlayPause")
@@ -387,16 +491,17 @@ class SoundOscilloscopeWindow(QMainWindow):
 
         self.btn_stop_file = QPushButton("⏹")
         self.btn_stop_file.setToolTip("Parar e voltar ao início")
-        self.btn_stop_file.setFixedWidth(34)
+        self.btn_stop_file.setFixedWidth(32)
         self.btn_stop_file.clicked.connect(self._on_stop_file_clicked)
 
-        self.lbl_track_name = QLabel("")
+        self.lbl_track_name = ElidedLabel("", Qt.TextElideMode.ElideMiddle)
         self.lbl_track_name.setStyleSheet("font-weight: 600; color: #1E293B;")
-        self.lbl_track_name.setMaximumWidth(260)
+        self.lbl_track_name.setMinimumWidth(48)
 
         self.sld_seek = QSlider(Qt.Orientation.Horizontal)
         self.sld_seek.setRange(0, 10000)
         self.sld_seek.setValue(0)
+        self.sld_seek.setMinimumWidth(60)
         self.sld_seek.sliderPressed.connect(self._on_seek_pressed)
         self.sld_seek.sliderMoved.connect(self._on_seek_moved)
         self.sld_seek.sliderReleased.connect(self._on_seek_released)
@@ -406,17 +511,17 @@ class SoundOscilloscopeWindow(QMainWindow):
         mono_time.setStyleHint(QFont.StyleHint.TypeWriter)
         self.lbl_time = QLabel("00:00 / 00:00")
         self.lbl_time.setFont(mono_time)
-        self.lbl_time.setMinimumWidth(98)
+        self.lbl_time.setMinimumWidth(90)
 
-        lbl_vol = QLabel("Vol:")
-        lbl_vol.setStyleSheet("font-weight: 600; margin-left: 4px;")
+        self.lbl_vol_title = QLabel("Vol:")
+        self.lbl_vol_title.setStyleSheet("font-weight: 600;")
         self.sld_volume = QSlider(Qt.Orientation.Horizontal)
         self.sld_volume.setRange(0, 100)
         self.sld_volume.setValue(85)
-        self.sld_volume.setFixedWidth(84)
+        self.sld_volume.setFixedWidth(74)
         self.sld_volume.valueChanged.connect(self._on_volume_changed)
         self.lbl_vol = QLabel("85%")
-        self.lbl_vol.setMinimumWidth(34)
+        self.lbl_vol.setMinimumWidth(32)
 
         self.chk_loop = QCheckBox("Loop")
         self.chk_loop.toggled.connect(self._on_loop_toggled)
@@ -437,20 +542,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.btn_close_file = QPushButton("Voltar p/ Mic")
         self.btn_close_file.clicked.connect(lambda: self._exit_file_mode(restart_mic=True))
 
-        p_layout.addWidget(self.btn_play_pause)
-        p_layout.addWidget(self.btn_stop_file)
-        p_layout.addWidget(self.lbl_track_name)
-        p_layout.addWidget(self.sld_seek, 1)
-        p_layout.addWidget(self.lbl_time)
-        p_layout.addWidget(lbl_vol)
-        p_layout.addWidget(self.sld_volume)
-        p_layout.addWidget(self.lbl_vol)
-        p_layout.addWidget(self.chk_loop)
-        p_layout.addWidget(self.chk_show_video)
-        p_layout.addWidget(self.btn_pip)
-        p_layout.addWidget(self.btn_close_file)
         self.player_bar.setVisible(False)
-        root.addWidget(self.player_bar)
+        self.root_layout.addWidget(self.player_bar)
 
         # --- 2. ÁREA DOS GRÁFICOS (SUB-QMAINWINDOW COM DOCK LIVRE + PiP PARA VÍDEO) ---
         self.plots_host = QMainWindow()
@@ -463,8 +556,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.fft_plot = SpectrumPlotWidget()
         self.main_splitter.addWidget(self.wave_plot)
         self.main_splitter.addWidget(self.fft_plot)
-        self.main_splitter.setStretchFactor(0, 58)
-        self.main_splitter.setStretchFactor(1, 42)
+        self.main_splitter.setStretchFactor(0, 56)
+        self.main_splitter.setStretchFactor(1, 44)
         self.plots_host.setCentralWidget(self.main_splitter)
 
         self.video_dock = VideoDockWidget(self.plots_host)
@@ -485,90 +578,405 @@ class SoundOscilloscopeWindow(QMainWindow):
             self._media_player.playbackStateChanged.connect(lambda _s: self._sync_player_buttons())
             self._media_player.errorOccurred.connect(self._on_media_error)
 
-        root.addWidget(self.plots_host, 1)
+        self.root_layout.addWidget(self.plots_host, 1)
 
-        # --- 3. PAINEL ESCURO DE TELEMETRIA DE ÁUDIO ---
-        pnl = QFrame()
-        pnl.setObjectName("telemetryPanel")
-        pnl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        pnl_layout = QVBoxLayout(pnl)
-        pnl_layout.setContentsMargins(14, 8, 14, 10)
-        pnl_layout.setSpacing(6)
+        # --- 3. PAINEL ESCURO DE TELEMETRIA DE ÁUDIO (OCULTO POR PADRÃO) ---
+        self.telemetry_panel = QFrame()
+        self.telemetry_panel.setObjectName("telemetryPanel")
+        self.telemetry_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.telemetry_layout = QVBoxLayout(self.telemetry_panel)
+        self.telemetry_layout.setContentsMargins(12, 8, 12, 10)
+        self.telemetry_layout.setSpacing(6)
 
-        self.lbl_panel_title = QLabel(
-            f"Telemetria de Áudio em Tempo Real (fs = {self.sample_rate} Hz | Afinação A4 = 440 Hz)"
+        telemetry_hdr = QHBoxLayout()
+        telemetry_hdr.setContentsMargins(0, 0, 0, 0)
+        telemetry_hdr.setSpacing(8)
+
+        self.lbl_panel_title = ElidedLabel(
+            f"Telemetria de Áudio em Tempo Real (fs = {self.sample_rate} Hz | Afinação A4 = 440 Hz)",
+            Qt.TextElideMode.ElideRight,
         )
         self.lbl_panel_title.setStyleSheet("color: #E2E8F0; font-weight: bold; font-size: 12px;")
-        pnl_layout.addWidget(self.lbl_panel_title)
 
-        cols = QHBoxLayout()
-        cols.setSpacing(20)
+        self.btn_hide_telemetry = QPushButton("×")
+        self.btn_hide_telemetry.setObjectName("btnHideTelemetry")
+        self.btn_hide_telemetry.setFixedSize(22, 20)
+        self.btn_hide_telemetry.setToolTip("Ocultar painel de telemetria")
+        self.btn_hide_telemetry.clicked.connect(lambda: self.btn_toggle_telemetry.setChecked(False))
+
+        telemetry_hdr.addWidget(self.lbl_panel_title, 1)
+        telemetry_hdr.addWidget(self.btn_hide_telemetry)
+        self.telemetry_layout.addLayout(telemetry_hdr)
+
+        self.telemetry_cols = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.telemetry_cols.setContentsMargins(0, 0, 0, 0)
+        self.telemetry_cols.setSpacing(20)
         mono = QFont("Monospace", 10)
         mono.setStyleHint(QFont.StyleHint.TypeWriter)
 
         self.txt_left = QLabel("Aguardando sinal de áudio...\n\n\n")
         self.txt_left.setFont(mono)
         self.txt_left.setStyleSheet("color: #59FF8C;")
+        self.txt_left.setWordWrap(True)
+        self.txt_left.setMinimumWidth(0)
         self.txt_left.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.txt_left.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
         self.txt_right = QLabel("\n\n\n")
         self.txt_right.setFont(mono)
         self.txt_right.setStyleSheet("color: #73E6FF;")
+        self.txt_right.setWordWrap(True)
+        self.txt_right.setMinimumWidth(0)
         self.txt_right.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.txt_right.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
-        cols.addWidget(self.txt_left, 1)
-        cols.addWidget(self.txt_right, 1)
-        pnl_layout.addLayout(cols)
-        root.addWidget(pnl)
+        self.telemetry_cols.addWidget(self.txt_left, 1)
+        self.telemetry_cols.addWidget(self.txt_right, 1)
+        self.telemetry_layout.addLayout(self.telemetry_cols)
+        self.telemetry_panel.setVisible(False)
+        self.root_layout.addWidget(self.telemetry_panel)
 
         # --- 4. CONTROLES INFERIORES (ZOOM, PAN, PAUSAR, CAPTURAR E SALVAR) ---
-        bottom = QHBoxLayout()
-        bottom.setSpacing(10)
+        self.bottom_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.bottom_layout.setContentsMargins(0, 0, 0, 0)
+        self.bottom_layout.setSpacing(8)
 
-        lbl_win = QLabel("Janela (Zoom):")
-        lbl_win.setStyleSheet("font-weight: 600;")
+        self.zoom_pan_container = QWidget()
+        self.zoom_pan_layout = QHBoxLayout(self.zoom_pan_container)
+        self.zoom_pan_layout.setContentsMargins(0, 0, 0, 0)
+        self.zoom_pan_layout.setSpacing(6)
+
+        self.lbl_win = QLabel("Janela (Zoom):")
+        self.lbl_win.setStyleSheet("font-weight: 600;")
         self.sld_win = QSlider(Qt.Orientation.Horizontal)
         self.sld_win.setRange(64, self.fft_size)
         self.sld_win.setValue(min(1536, self.fft_size))
-        self.sld_win.setMinimumWidth(160)
+        self.sld_win.setMinimumWidth(60)
         self.sld_win.valueChanged.connect(self._on_sliders_changed)
 
         self.lbl_win_val = QLabel("")
-        self.lbl_win_val.setMinimumWidth(78)
+        self.lbl_win_val.setMinimumWidth(52)
 
-        lbl_pan = QLabel("Pan/Scroll:")
-        lbl_pan.setStyleSheet("font-weight: 600;")
+        self.lbl_pan = QLabel("Pan/Scroll:")
+        self.lbl_pan.setStyleSheet("font-weight: 600;")
         self.sld_pan = QSlider(Qt.Orientation.Horizontal)
         self.sld_pan.setRange(0, max(1, self.fft_size - 1536))
         self.sld_pan.setValue(0)
-        self.sld_pan.setMinimumWidth(160)
+        self.sld_pan.setMinimumWidth(60)
         self.sld_pan.valueChanged.connect(self._on_sliders_changed)
+
+        self.zoom_pan_layout.addWidget(self.lbl_win)
+        self.zoom_pan_layout.addWidget(self.sld_win, 1)
+        self.zoom_pan_layout.addWidget(self.lbl_win_val)
+        self.zoom_pan_layout.addWidget(self.lbl_pan)
+        self.zoom_pan_layout.addWidget(self.sld_pan, 1)
+
+        self.actions_container = QWidget()
+        self.actions_layout = QHBoxLayout(self.actions_container)
+        self.actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.actions_layout.setSpacing(8)
 
         self.btn_pause = QPushButton("PAUSAR / CONTINUAR")
         self.btn_pause.setObjectName("btnPause")
         self.btn_pause.setCheckable(True)
         self.btn_pause.setMinimumHeight(34)
-        self.btn_pause.setMinimumWidth(165)
         self.btn_pause.toggled.connect(self._on_pause_toggled)
 
         self.btn_save = QPushButton("CAPTURAR E SALVAR")
         self.btn_save.setObjectName("btnSave")
         self.btn_save.setMinimumHeight(34)
-        self.btn_save.setMinimumWidth(165)
         self.btn_save.clicked.connect(self._on_save_clicked)
 
-        bottom.addWidget(lbl_win)
-        bottom.addWidget(self.sld_win, 1)
-        bottom.addWidget(self.lbl_win_val)
-        bottom.addWidget(lbl_pan)
-        bottom.addWidget(self.sld_pan, 1)
-        bottom.addWidget(self.btn_pause)
-        bottom.addWidget(self.btn_save)
-        root.addLayout(bottom)
+        self.actions_layout.addWidget(self.btn_pause, 1)
+        self.actions_layout.addWidget(self.btn_save, 1)
+
+        self.bottom_layout.addWidget(self.zoom_pan_container, 1)
+        self.bottom_layout.addWidget(self.actions_container, 0)
+        self.root_layout.addLayout(self.bottom_layout)
 
         self._apply_sample_rate(self.sample_rate)
+        self._apply_responsive_layout(self.width(), self.height(), force=True)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        sz = event.size()
+        self._apply_responsive_layout(sz.width(), sz.height())
+
+    def _on_telemetry_toggled(self, visible: bool) -> None:
+        self.telemetry_panel.setVisible(bool(visible))
+        if visible:
+            self._update_panel_title()
+            self._update_telemetry()
+
+    def _clear_box_layout(self, layout: QHBoxLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            if item is None:
+                break
+
+    def _layout_player_bar(self, tier: LayoutTier) -> None:
+        """Reorganiza os controles da barra de player em 1, 2 ou 3 linhas conforme a largura."""
+        for lay in (self._player_row_1_layout, self._player_row_2_layout, self._player_row_3_layout):
+            self._clear_box_layout(lay)
+
+        if tier in (LayoutTier.WIDE, LayoutTier.FULL):
+            self.btn_play_pause.setMinimumWidth(92)
+            self.btn_close_file.setText("Voltar p/ Mic")
+            self.sld_volume.setFixedWidth(84)
+            self.lbl_track_name.setMinimumWidth(150)
+            self.lbl_track_name.setMaximumWidth(260)
+
+            self._player_row_1_layout.addWidget(self.btn_play_pause)
+            self._player_row_1_layout.addWidget(self.btn_stop_file)
+            self._player_row_1_layout.addWidget(self.lbl_track_name)
+            self._player_row_1_layout.addWidget(self.sld_seek, 1)
+            self._player_row_1_layout.addWidget(self.lbl_time)
+            self._player_row_1_layout.addWidget(self.lbl_vol_title)
+            self._player_row_1_layout.addWidget(self.sld_volume)
+            self._player_row_1_layout.addWidget(self.lbl_vol)
+            self._player_row_1_layout.addWidget(self.chk_loop)
+            self._player_row_1_layout.addWidget(self.chk_show_video)
+            self._player_row_1_layout.addWidget(self.btn_pip)
+            self._player_row_1_layout.addWidget(self.btn_close_file)
+
+            self._player_row_2.setVisible(False)
+            self._player_row_3.setVisible(False)
+        elif tier == LayoutTier.MEDIUM:
+            self.btn_play_pause.setMinimumWidth(86)
+            self.btn_close_file.setText("Voltar p/ Mic")
+            self.sld_volume.setFixedWidth(76)
+            self.lbl_track_name.setMinimumWidth(60)
+            self.lbl_track_name.setMaximumWidth(16777215)
+
+            self._player_row_1_layout.addWidget(self.btn_play_pause)
+            self._player_row_1_layout.addWidget(self.btn_stop_file)
+            self._player_row_1_layout.addWidget(self.lbl_track_name, 1)
+            self._player_row_1_layout.addWidget(self.chk_loop)
+            self._player_row_1_layout.addWidget(self.chk_show_video)
+            self._player_row_1_layout.addWidget(self.btn_pip)
+            self._player_row_1_layout.addWidget(self.btn_close_file)
+
+            self._player_row_2_layout.addWidget(self.sld_seek, 1)
+            self._player_row_2_layout.addWidget(self.lbl_time)
+            self._player_row_2_layout.addWidget(self.lbl_vol_title)
+            self._player_row_2_layout.addWidget(self.sld_volume)
+            self._player_row_2_layout.addWidget(self.lbl_vol)
+
+            self._player_row_2.setVisible(True)
+            self._player_row_3.setVisible(False)
+        else:
+            self.btn_play_pause.setMinimumWidth(72)
+            self.btn_close_file.setText("Mic")
+            self.sld_volume.setFixedWidth(64)
+            self.lbl_track_name.setMinimumWidth(48)
+            self.lbl_track_name.setMaximumWidth(16777215)
+
+            self._player_row_1_layout.addWidget(self.btn_play_pause)
+            self._player_row_1_layout.addWidget(self.btn_stop_file)
+            self._player_row_1_layout.addWidget(self.lbl_track_name, 1)
+            self._player_row_1_layout.addWidget(self.btn_close_file)
+
+            self._player_row_2_layout.addWidget(self.sld_seek, 1)
+            self._player_row_2_layout.addWidget(self.lbl_time)
+
+            self._player_row_3_layout.addWidget(self.lbl_vol_title)
+            self._player_row_3_layout.addWidget(self.sld_volume)
+            self._player_row_3_layout.addWidget(self.lbl_vol)
+            self._player_row_3_layout.addStretch(1)
+            self._player_row_3_layout.addWidget(self.chk_loop)
+            self._player_row_3_layout.addWidget(self.chk_show_video)
+            self._player_row_3_layout.addWidget(self.btn_pip)
+
+            self._player_row_2.setVisible(True)
+            self._player_row_3.setVisible(True)
+
+    def _sync_zoom_pan_visibility(self) -> None:
+        """Oculta sliders de Zoom/Pan quando a forma de onda está oculta em larguras compactas."""
+        tier = self._layout_tier or classify_layout_tier(self.width())
+        hide_disabled = (not self._profile.show_waveform) and tier in (
+            LayoutTier.COMPACT,
+            LayoutTier.MEDIUM,
+        )
+        self.zoom_pan_container.setVisible(not hide_disabled)
+
+    def _refresh_pause_button_text(self) -> None:
+        tier = self._layout_tier or classify_layout_tier(self.width())
+        paused = self.btn_pause.isChecked()
+        if paused:
+            self.btn_pause.setText(
+                "PAUSADO (CONTINUAR)" if tier == LayoutTier.COMPACT else "PAUSADO (CLIQUE P/ CONTINUAR)"
+            )
+        else:
+            self.btn_pause.setText("PAUSAR / CONTINUAR")
+
+    def _apply_responsive_layout(self, width: int, height: int, *, force: bool = False) -> None:
+        """Adapta barras, labels, splitter e telemetria para 25%, 50%, 75% e 100% da tela."""
+        tier = classify_layout_tier(width)
+        tier_changed = force or (tier != self._layout_tier)
+        if tier_changed:
+            self._layout_tier = tier
+
+            # Margens e espaçamento globais
+            if tier == LayoutTier.COMPACT:
+                self.root_layout.setContentsMargins(8, 6, 8, 6)
+                self.root_layout.setSpacing(6)
+                self.fft_opts_layout.setContentsMargins(8, 4, 8, 4)
+                self.fft_opts_layout.setHorizontalSpacing(8)
+                self.fft_opts_layout.setVerticalSpacing(4)
+                self.telemetry_layout.setContentsMargins(10, 6, 10, 8)
+            elif tier == LayoutTier.MEDIUM:
+                self.root_layout.setContentsMargins(10, 8, 10, 8)
+                self.root_layout.setSpacing(8)
+                self.fft_opts_layout.setContentsMargins(9, 5, 9, 5)
+                self.fft_opts_layout.setHorizontalSpacing(9)
+                self.fft_opts_layout.setVerticalSpacing(5)
+                self.telemetry_layout.setContentsMargins(12, 8, 12, 9)
+            else:
+                self.root_layout.setContentsMargins(14, 10, 14, 10)
+                self.root_layout.setSpacing(10)
+                self.fft_opts_layout.setContentsMargins(10, 5, 10, 5)
+                self.fft_opts_layout.setHorizontalSpacing(10)
+                self.fft_opts_layout.setVerticalSpacing(5)
+                self.telemetry_layout.setContentsMargins(14, 8, 14, 10)
+
+            # 1. Barra superior: 1 linha em >=1020px, 2 linhas em <1020px
+            if tier in (LayoutTier.WIDE, LayoutTier.FULL):
+                self.top_bar_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+                self.top_bar_layout.setStretch(0, 1)
+                self.top_bar_layout.setStretch(1, 0)
+                self.top_fft_layout.setStretch(1, 0)
+                self.cmb_fft_mode.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            else:
+                self.top_bar_layout.setDirection(QBoxLayout.Direction.TopToBottom)
+                self.top_bar_layout.setStretch(0, 0)
+                self.top_bar_layout.setStretch(1, 0)
+                self.top_fft_layout.setStretch(1, 1)
+                self.cmb_fft_mode.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+            if tier == LayoutTier.COMPACT:
+                self.lbl_src.setText("Entrada:")
+                self.btn_open_file.setText("Abrir...")
+                self.lbl_fft_mode.setText("Faixa:")
+                self.lbl_fft_size.setText("Bloco:")
+                self.lbl_fft_opts.setVisible(False)
+                self.chk_show_peak.setText("Pico")
+                self.chk_show_note.setText("Nota")
+                self.chk_detect_chords.setText("Acordes")
+                self.btn_reset_peak.setText("Zerar")
+                self.lbl_win.setText("Zoom:")
+                self.lbl_pan.setText("Pan:")
+            elif tier == LayoutTier.MEDIUM:
+                self.lbl_src.setText("Entrada de Áudio:")
+                self.btn_open_file.setText("Abrir Áudio/Vídeo...")
+                self.lbl_fft_mode.setText("Faixa FFT:")
+                self.lbl_fft_size.setText("Bloco FFT:")
+                self.lbl_fft_opts.setVisible(True)
+                self.lbl_fft_opts.setText("FFT:")
+                self.chk_show_peak.setText("Mostrar Pico")
+                self.chk_show_note.setText("Mostrar Nota")
+                self.chk_detect_chords.setText("Acordes (Polifônico)")
+                self.btn_reset_peak.setText("Zerar Pico")
+                self.lbl_win.setText("Janela (Zoom):")
+                self.lbl_pan.setText("Pan/Scroll:")
+            else:
+                self.lbl_src.setText("Entrada de Áudio:")
+                self.btn_open_file.setText("Abrir Áudio/Vídeo...")
+                self.lbl_fft_mode.setText("Faixa FFT:")
+                self.lbl_fft_size.setText("Bloco FFT:")
+                self.lbl_fft_opts.setVisible(True)
+                self.lbl_fft_opts.setText("Marcações FFT:")
+                self.chk_show_peak.setText("Mostrar Pico")
+                self.chk_show_note.setText("Mostrar Nota")
+                self.chk_detect_chords.setText("Detectar Acordes (Polifônico)")
+                self.btn_reset_peak.setText("Zerar Pico")
+                self.lbl_win.setText("Janela (Zoom):")
+                self.lbl_pan.setText("Pan/Scroll:")
+
+            # 2. Barra do player
+            self._layout_player_bar(tier)
+
+            # 3. Rodapé (Zoom/Pan + Pausar/Capturar)
+            if tier in (LayoutTier.WIDE, LayoutTier.FULL):
+                self.bottom_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+                self.bottom_layout.setStretch(0, 1)
+                self.bottom_layout.setStretch(1, 0)
+                self.btn_pause.setMinimumWidth(150)
+                self.btn_save.setMinimumWidth(150)
+                self.lbl_win_val.setMinimumWidth(64)
+            else:
+                self.bottom_layout.setDirection(QBoxLayout.Direction.TopToBottom)
+                self.bottom_layout.setStretch(0, 0)
+                self.bottom_layout.setStretch(1, 0)
+                self.btn_pause.setMinimumWidth(0)
+                self.btn_save.setMinimumWidth(0)
+                self.lbl_win_val.setMinimumWidth(48)
+
+            self._sync_zoom_pan_visibility()
+            self._refresh_pause_button_text()
+            self._update_panel_title()
+
+            # Em modo compacto, move vídeo acoplado lateralmente para o topo
+            if (
+                tier == LayoutTier.COMPACT
+                and self.video_dock.isVisible()
+                and not self.video_dock.isFloating()
+            ):
+                cur_area = self.plots_host.dockWidgetArea(self.video_dock)
+                if cur_area in (
+                    Qt.DockWidgetArea.LeftDockWidgetArea,
+                    Qt.DockWidgetArea.RightDockWidgetArea,
+                ):
+                    self._dock_video_to(Qt.DockWidgetArea.TopDockWidgetArea)
+
+        # 4. Orientação adaptativa do splitter (Vertical em 25%/50% quando há altura suficiente)
+        want_vertical = (width < 1020) and (height >= 520)
+        if force or (want_vertical != self._splitter_vertical):
+            self._splitter_vertical = want_vertical
+            if want_vertical:
+                self.main_splitter.setOrientation(Qt.Orientation.Vertical)
+                self.main_splitter.setStretchFactor(0, 46)
+                self.main_splitter.setStretchFactor(1, 54)
+                self.main_splitter.setSizes([460, 540])
+            else:
+                self.main_splitter.setOrientation(Qt.Orientation.Horizontal)
+                self.main_splitter.setStretchFactor(0, 56)
+                self.main_splitter.setStretchFactor(1, 44)
+                self.main_splitter.setSizes([560, 440])
+
+        # 5. Colunas e tipografia da telemetria
+        want_single_col = width < 820
+        if force or tier_changed or (want_single_col != self._telemetry_single_col):
+            self._telemetry_single_col = want_single_col
+            if want_single_col:
+                self.telemetry_cols.setDirection(QBoxLayout.Direction.TopToBottom)
+                self.telemetry_cols.setSpacing(4)
+            else:
+                self.telemetry_cols.setDirection(QBoxLayout.Direction.LeftToRight)
+                self.telemetry_cols.setSpacing(20 if tier == LayoutTier.FULL else 14)
+
+            font_pt = {
+                LayoutTier.COMPACT: 8,
+                LayoutTier.MEDIUM: 8.5,
+                LayoutTier.WIDE: 9,
+                LayoutTier.FULL: 10,
+            }[tier]
+            mono = QFont("Monospace")
+            mono.setPointSizeF(font_pt)
+            mono.setStyleHint(QFont.StyleHint.TypeWriter)
+            self.txt_left.setFont(mono)
+            self.txt_right.setFont(mono)
+            if self._samples is not None and self._spec is not None:
+                self._update_telemetry()
+
+        if self._profile_group.layout() is not None:
+            self._profile_group.layout().invalidate()
+            self._profile_group.layout().activate()
+        if self._trailing_opts_group.layout() is not None:
+            self._trailing_opts_group.layout().invalidate()
+            self._trailing_opts_group.layout().activate()
+        self.fft_opts_layout.invalidate()
+        self.fft_opts_frame.updateGeometry()
+        self.root_layout.invalidate()
 
     def _populate_sources(self) -> None:
         self.cmb_source.blockSignals(True)
@@ -690,13 +1098,13 @@ class SoundOscilloscopeWindow(QMainWindow):
         """Mantém o miniplayer compacto para que os gráficos permaneçam predominantes."""
         if self.video_dock.isFloating() or not self.video_dock.isVisible():
             return
-        host_w = max(800, self.plots_host.width(), self.width() - 28)
-        host_h = max(360, self.plots_host.height(), int(self.height() * 0.62))
+        host_w = max(240, self.plots_host.width(), self.width() - 28)
+        host_h = max(220, self.plots_host.height(), int(self.height() * 0.58))
         if area in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea):
-            vid_w = max(195, min(260, int(host_w * 0.19)))
+            vid_w = max(165, min(260, int(host_w * 0.21)))
             self.plots_host.resizeDocks([self.video_dock], [vid_w], Qt.Orientation.Horizontal)
         else:
-            vid_h = max(130, min(185, int(host_h * 0.28)))
+            vid_h = max(115, min(185, int(host_h * 0.28)))
             self.plots_host.resizeDocks([self.video_dock], [vid_h], Qt.Orientation.Vertical)
 
     def _dock_video_to(self, area: Qt.DockWidgetArea) -> None:
@@ -760,10 +1168,17 @@ class SoundOscilloscopeWindow(QMainWindow):
         return self._fps_override if self._fps_override is not None else self._profile.fps
 
     def _update_panel_title(self) -> None:
-        self.lbl_panel_title.setText(
-            f"Telemetria de Áudio em Tempo Real (fs = {self.sample_rate} Hz | "
-            f"Modo: {self._profile.label} · {self._effective_fps()} FPS | A4 = 440 Hz)"
-        )
+        tier = self._layout_tier or classify_layout_tier(self.width())
+        if tier == LayoutTier.COMPACT:
+            self.lbl_panel_title.setText(
+                f"Telemetria · {self.sample_rate / 1000.0:.1f} kHz · "
+                f"{self._profile.label} · {self._effective_fps()} FPS"
+            )
+        else:
+            self.lbl_panel_title.setText(
+                f"Telemetria de Áudio em Tempo Real (fs = {self.sample_rate} Hz | "
+                f"Modo: {self._profile.label} · {self._effective_fps()} FPS | A4 = 440 Hz)"
+            )
 
     def _apply_sample_rate(self, sr: int) -> None:
         self.sample_rate = max(8000, int(sr))
@@ -779,7 +1194,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.btn_play_pause.setText("⏸ Pausar" if playing else "▶ Tocar")
         self.btn_pause.blockSignals(True)
         self.btn_pause.setChecked(not playing)
-        self.btn_pause.setText("PAUSAR / CONTINUAR" if playing else "PAUSADO (CLIQUE P/ CONTINUAR)")
+        self._refresh_pause_button_text()
         self.btn_pause.blockSignals(False)
 
     def _update_player_time_ui(self, sample_idx: int) -> None:
@@ -856,11 +1271,10 @@ class SoundOscilloscopeWindow(QMainWindow):
         ch_txt = "Mono" if audio.channels == 1 else "Stereo"
         kind_tag = "Vídeo · " if audio.has_video else ""
         name_txt = audio.path.name
-        if len(name_txt) > 28:
-            name_txt = name_txt[:25] + "..."
-        self.lbl_track_name.setText(
+        self._full_track_label = (
             f"{name_txt} ({kind_tag}{audio.sample_rate / 1000.0:.1f} kHz · {ch_txt})"
         )
+        self.lbl_track_name.setText(self._full_track_label)
         self.lbl_track_name.setToolTip(str(audio.path))
         self.player_bar.setVisible(True)
 
@@ -868,13 +1282,17 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.btn_pip.setVisible(audio.has_video)
         if audio.has_video:
             self.video_dock.frame_widget.clear("Carregando vídeo...")
-            self.video_dock.lbl_title.setText(f"Vídeo · {name_txt}" if len(name_txt) <= 18 else "Vídeo")
+            short_vid = name_txt[:15] + "..." if len(name_txt) > 18 else name_txt
+            self.video_dock.lbl_title.setText(f"Vídeo · {short_vid}" if len(short_vid) <= 18 else "Vídeo")
             self.chk_show_video.blockSignals(True)
             self.chk_show_video.setChecked(True)
             self.chk_show_video.blockSignals(False)
             self.video_dock.setVisible(True)
             if not self.video_dock.isFloating():
-                self._resize_video_dock_compact(self.video_dock.last_dock_area)
+                if self._layout_tier == LayoutTier.COMPACT:
+                    self._dock_video_to(Qt.DockWidgetArea.TopDockWidgetArea)
+                else:
+                    self._resize_video_dock_compact(self.video_dock.last_dock_area)
             self.btn_pip.blockSignals(True)
             self.btn_pip.setChecked(self.video_dock.isFloating())
             self.btn_pip.blockSignals(False)
@@ -915,6 +1333,8 @@ class SoundOscilloscopeWindow(QMainWindow):
         if self.video_dock.isFloating():
             self.video_dock.set_pip_mode(False)
         self.video_dock.setVisible(False)
+        self._full_track_label = ""
+        self.lbl_track_name.setText("")
         self._apply_sample_rate(self._mic_sample_rate)
         self.setWindowTitle("Sound Analyzer — Osciloscópio Digital & Analisador FFT em Tempo Real")
         self._peak_hold_dbfs = None
@@ -924,7 +1344,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         if restart_mic:
             self.btn_pause.blockSignals(True)
             self.btn_pause.setChecked(False)
-            self.btn_pause.setText("PAUSAR / CONTINUAR")
+            self._refresh_pause_button_text()
             self.btn_pause.blockSignals(False)
             self._start_selected_source()
             if not self._timer.isActive():
@@ -1120,6 +1540,7 @@ class SoundOscilloscopeWindow(QMainWindow):
         self.wave_plot.setVisible(prof.show_waveform)
         self.sld_win.setEnabled(prof.show_waveform)
         self.sld_pan.setEnabled(prof.show_waveform)
+        self._sync_zoom_pan_visibility()
 
         self.chk_show_peak.blockSignals(True)
         self.chk_show_peak.setChecked(prof.show_peak_by_default)
@@ -1244,9 +1665,9 @@ class SoundOscilloscopeWindow(QMainWindow):
 
         if paused:
             self._stop_stream()
-            self.btn_pause.setText("PAUSADO (CLIQUE P/ CONTINUAR)")
+            self._refresh_pause_button_text()
         else:
-            self.btn_pause.setText("PAUSAR / CONTINUAR")
+            self._refresh_pause_button_text()
             self._start_selected_source()
 
     def _on_sliders_changed(self) -> None:
@@ -1420,6 +1841,9 @@ class SoundOscilloscopeWindow(QMainWindow):
         metrics = self._metrics or compute_audio_metrics(self._samples, self.sample_rate)
         df_hz = self.sample_rate / max(1, self._samples.size)
 
+        tier = self._layout_tier or classify_layout_tier(self.width())
+        compact_fmt = tier in (LayoutTier.COMPACT, LayoutTier.MEDIUM)
+
         if self._pitch is not None and self._pitch.valid:
             note = frequency_to_musical_note(self._pitch.fundamental_hz)
             harm_tag = (
@@ -1427,23 +1851,34 @@ class SoundOscilloscopeWindow(QMainWindow):
                 if self._pitch.harmonic_count > 1
                 else "1 pico"
             )
-            note_line = (
-                f"{note.formatted:17s} | f0 = {self._pitch.fundamental_hz:7.2f} Hz ({harm_tag})"
-            )
+            if compact_fmt:
+                note_line = f"{note.formatted} | f0={self._pitch.fundamental_hz:.1f} Hz ({harm_tag})"
+            else:
+                note_line = (
+                    f"{note.formatted:17s} | f0 = {self._pitch.fundamental_hz:7.2f} Hz ({harm_tag})"
+                )
         elif self._pitch is None and not self._profile.always_compute_pitch:
             note_line = "desativado (modo leve)"
         else:
             note_line = "sem nota tonal / silêncio"
 
         if math.isfinite(self._spec.peak_frequency) and self._spec.peak_dbfs > -95.0:
-            peak_txt = f"{self._spec.peak_frequency:7.2f} Hz ({self._spec.peak_dbfs:+.1f} dBFS)"
+            peak_txt = (
+                f"{self._spec.peak_frequency:.1f} Hz ({self._spec.peak_dbfs:+.1f} dBFS)"
+                if compact_fmt
+                else f"{self._spec.peak_frequency:7.2f} Hz ({self._spec.peak_dbfs:+.1f} dBFS)"
+            )
         else:
             peak_txt = "silêncio"
 
         if self._per is None or self._per.method == "skipped":
             acf_txt = "desativado (modo leve)"
         elif self._per.is_periodic:
-            acf_txt = f"{self._per.freq_hz:6.1f} Hz (T={self._per.period_sec * 1e3:.2f} ms)"
+            acf_txt = (
+                f"{self._per.freq_hz:.1f} Hz ({self._per.period_sec * 1e3:.2f} ms)"
+                if compact_fmt
+                else f"{self._per.freq_hz:6.1f} Hz (T={self._per.period_sec * 1e3:.2f} ms)"
+            )
         else:
             acf_txt = "aperiódico"
 
@@ -1454,12 +1889,20 @@ class SoundOscilloscopeWindow(QMainWindow):
         )
         trig_txt = self._trig.trig_str if self._trig is not None else "Só FFT (onda oculta)"
 
-        left_lines = [
-            f"NOTA (HARMÔNICOS): {note_line}",
-            f"PICO FFT / ACF   : {peak_txt} | ACF: {acf_txt}",
-            f"TAXA / RESOLUÇÃO : fs = {self.sample_rate} Hz | N = {self._samples.size} (df = {df_hz:.2f} Hz)",
-            f"TRIGGER / TIMBRE : {trig_txt} | Centróide: {centroid_txt}",
-        ]
+        if compact_fmt:
+            left_lines = [
+                f"NOTA (HARMÔNICOS): {note_line}",
+                f"PICO FFT/ACF: {peak_txt} | ACF: {acf_txt}",
+                f"TAXA/RES: fs={self.sample_rate} Hz | N={self._samples.size} (df={df_hz:.2f} Hz)",
+                f"TRIGGER/TIMBRE: {trig_txt} | Centróide: {centroid_txt}",
+            ]
+        else:
+            left_lines = [
+                f"NOTA (HARMÔNICOS): {note_line}",
+                f"PICO FFT / ACF   : {peak_txt} | ACF: {acf_txt}",
+                f"TAXA / RESOLUÇÃO : fs = {self.sample_rate} Hz | N = {self._samples.size} (df = {df_hz:.2f} Hz)",
+                f"TRIGGER / TIMBRE : {trig_txt} | Centróide: {centroid_txt}",
+            ]
         if self.chk_detect_chords.isChecked():
             if self._chord is not None and self._chord.valid:
                 n_notes = len(self._chord.notes)
@@ -1467,7 +1910,8 @@ class SoundOscilloscopeWindow(QMainWindow):
                 chord_txt = f"{self._chord.formatted} ({n_notes} {unit})"
             else:
                 chord_txt = "sem notas / silêncio"
-            left_lines.insert(1, f"ACORDE (NOTAS)   : {chord_txt}")
+            chord_prefix = "ACORDE (NOTAS):" if compact_fmt else "ACORDE (NOTAS)   :"
+            left_lines.insert(1, f"{chord_prefix} {chord_txt}")
 
         self.txt_left.setText("\n".join(left_lines))
 
@@ -1480,25 +1924,38 @@ class SoundOscilloscopeWindow(QMainWindow):
             pos_str = format_timestamp(display_sec)
             dur_str = format_timestamp(self._loaded_audio.duration_sec)
             src_label = f"{self._loaded_audio.path.name} ({pos_str}/{dur_str})"
-            active_prefix = "VÍDEO ATIVO      " if self._loaded_audio.has_video else "ARQUIVO ATIVO    "
+            active_prefix = (
+                ("VÍDEO" if self._loaded_audio.has_video else "ARQUIVO")
+                if compact_fmt
+                else ("VÍDEO ATIVO      " if self._loaded_audio.has_video else "ARQUIVO ATIVO    ")
+            )
         else:
             src_label = self.stream.source.label if self.stream is not None else self.cmb_source.currentText()
-            active_prefix = "ENTRADA ATIVA    "
-        if len(src_label) > 46:
-            src_label = src_label[:43] + "..."
+            active_prefix = "ENTRADA" if compact_fmt else "ENTRADA ATIVA    "
+        max_src_chars = 36 if compact_fmt else 46
+        if len(src_label) > max_src_chars:
+            src_label = src_label[: max_src_chars - 3] + "..."
 
         status_line = (
-            f"SALVO EM         : {self._status_flash_text}"
+            f"{'SALVO EM' if compact_fmt else 'SALVO EM         '}: {self._status_flash_text}"
             if self._status_flash_text
             else f"{active_prefix}: {src_label}"
         )
 
-        self.txt_right.setText(
-            f"NÍVEL RMS / PICO : RMS = {metrics.rms_dbfs:6.1f} dBFS | Pico = {metrics.peak_dbfs:6.1f} dBFS\n"
-            f"CREST / EXCURSÃO : Crest = {metrics.crest_factor_db:4.1f} dB | Vpp = {metrics.vpp:.3f} | DC = {metrics.dc_offset:+.4f}\n"
-            f"ZCR / CLIPPING   : ZCR = {metrics.zcr_hz:6.1f} Hz | {clip_txt}\n"
-            f"{status_line}"
-        )
+        if compact_fmt:
+            self.txt_right.setText(
+                f"RMS/PICO: RMS={metrics.rms_dbfs:.1f} dBFS | Pico={metrics.peak_dbfs:.1f} dBFS\n"
+                f"CREST/Vpp: {metrics.crest_factor_db:.1f} dB | Vpp={metrics.vpp:.3f} | DC={metrics.dc_offset:+.4f}\n"
+                f"ZCR/CLIP: {metrics.zcr_hz:.1f} Hz | {clip_txt}\n"
+                f"{status_line}"
+            )
+        else:
+            self.txt_right.setText(
+                f"NÍVEL RMS / PICO : RMS = {metrics.rms_dbfs:6.1f} dBFS | Pico = {metrics.peak_dbfs:6.1f} dBFS\n"
+                f"CREST / EXCURSÃO : Crest = {metrics.crest_factor_db:4.1f} dB | Vpp = {metrics.vpp:.3f} | DC = {metrics.dc_offset:+.4f}\n"
+                f"ZCR / CLIPPING   : ZCR = {metrics.zcr_hz:6.1f} Hz | {clip_txt}\n"
+                f"{status_line}"
+            )
 
     def _on_save_clicked(self) -> None:
         if self._samples is None or self._samples.size == 0:
@@ -1529,11 +1986,18 @@ class SoundOscilloscopeWindow(QMainWindow):
         print(f"Tela do osciloscópio salva em: {png_path}")
 
         self._status_flash_text = f"data/{saved['wav'].name} + outputs/{png_path.name}"
+        self._save_flash_active = True
+        self.btn_save.setText("✓ CAPTURA SALVA!")
+        self.btn_save.setToolTip(f"Salvo em {self._status_flash_text}")
         self._update_telemetry()
-        QTimer.singleShot(4000, self._clear_status_flash)
+        QTimer.singleShot(3500, self._clear_status_flash)
 
     def _clear_status_flash(self) -> None:
         self._status_flash_text = ""
+        if self._save_flash_active:
+            self._save_flash_active = False
+            self.btn_save.setText("CAPTURAR E SALVAR")
+            self.btn_save.setToolTip("")
         self._update_telemetry()
 
     def closeEvent(self, event) -> None:  # noqa: N802
